@@ -1,6 +1,15 @@
-import type { BotId, BotMoveResponse, ChessVariant, EvalScore, GameModifierId } from '../types/chess';
+import type {
+  BotId,
+  BotMoveResponse,
+  ChessVariant,
+  CustomBotConfig,
+  EvalScore,
+  GameModifierId,
+} from '../types/chess';
+import { isBigBoardVariant } from '../data/variants';
 import { FastChessEngine, type Standard8x8Variant } from './fastEngine';
 import { TinyhouseEngine } from './tinyhouseEngine';
+import { BigBoardEngine } from './bigBoardEngine';
 import { analyzeAndClassifyMove, chooseBotMove, type MoveAnalysisResult } from './botBrain';
 
 export type WorkerRequest =
@@ -13,6 +22,7 @@ export type WorkerRequest =
       modifiers?: GameModifierId[];
       subMovesLeft?: number;
       historyFens?: string[];
+      customBotConfig?: CustomBotConfig;
     }
   | {
       type: 'classifyMove';
@@ -64,6 +74,7 @@ export type WorkerResponse =
 
 const engine = new FastChessEngine();
 const thEngine = new TinyhouseEngine();
+const bigEngine = new BigBoardEngine();
 
 self.onmessage = (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
@@ -72,6 +83,7 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
     case 'reset': {
       engine.clearTables();
       thEngine.clearTables();
+      bigEngine.clearTables();
       const res: WorkerResponse = { type: 'resetDone', id: msg.id };
       self.postMessage(res);
       break;
@@ -86,6 +98,8 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
         thEngine,
         msg.modifiers ?? [],
         msg.subMovesLeft,
+        bigEngine,
+        msg.customBotConfig,
       );
       const res: WorkerResponse = { type: 'botMoveResult', id: msg.id, result };
       self.postMessage(res);
@@ -104,6 +118,7 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
         thEngine,
         msg.modifiers ?? [],
         msg.subMovesLeft,
+        bigEngine,
       );
       const res: WorkerResponse = { type: 'classifyMoveResult', id: msg.id, result };
       self.postMessage(res);
@@ -114,6 +129,14 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
       if (msg.variant === 'tinyhouse') {
         thEngine.loadFen(msg.fen, msg.historyFens, mods, msg.subMovesLeft);
         const top = thEngine.searchBestMove(4, 150);
+        const evalScore: EvalScore = top
+          ? { cp: top.scoreWhite, mate: top.mate }
+          : { cp: 0, mate: null };
+        const res: WorkerResponse = { type: 'evalPositionResult', id: msg.id, evalScore };
+        self.postMessage(res);
+      } else if (isBigBoardVariant(msg.variant)) {
+        bigEngine.loadFen(msg.fen, msg.variant, msg.historyFens, mods, msg.subMovesLeft);
+        const top = bigEngine.searchBestMove(2, 160);
         const evalScore: EvalScore = top
           ? { cp: top.scoreWhite, mate: top.mate }
           : { cp: 0, mate: null };

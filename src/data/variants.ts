@@ -4,7 +4,9 @@ export interface VariantProfile {
   id: ChessVariant;
   name: string;
   shortName: string;
-  boardSize: 4 | 8;
+  boardSize: 4 | 8 | 16;
+  cols: number;
+  rows: number;
   tagline: string;
   rulesSummary: string;
   accent: string;
@@ -16,6 +18,8 @@ export const CHESS_VARIANTS: VariantProfile[] = [
     name: 'Standard Chess',
     shortName: 'Standard',
     boardSize: 8,
+    cols: 8,
+    rows: 8,
     tagline: 'Classic 8×8 rules',
     rulesSummary: 'Traditional tournament chess with classic opening theory, castling, and en passant.',
     accent: '#C69C53',
@@ -25,6 +29,8 @@ export const CHESS_VARIANTS: VariantProfile[] = [
     name: 'Random Chess',
     shortName: 'Random',
     boardSize: 8,
+    cols: 8,
+    rows: 8,
     tagline: 'Mirrored random back rank',
     rulesSummary:
       'Back-rank pieces are randomly shuffled into the exact same mirrored arrangement for both White and Black.',
@@ -35,6 +41,8 @@ export const CHESS_VARIANTS: VariantProfile[] = [
     name: "Fischer's Chess",
     shortName: 'Fischer 960',
     boardSize: 8,
+    cols: 8,
+    rows: 8,
     tagline: 'Chess960 castling rules',
     rulesSummary:
       'Randomized back rank with opposite-colored bishops and the King placed between the two rooks so castling works on both flanks.',
@@ -45,6 +53,8 @@ export const CHESS_VARIANTS: VariantProfile[] = [
     name: 'Tiny House Chess',
     shortName: 'Tiny House',
     boardSize: 4,
+    cols: 4,
+    rows: 4,
     tagline: '4×4 board · Drops · Fairy pieces',
     rulesSummary:
       'Ultra-compact 4×4 board with King, Wazir (1 orthogonal), Fers (1 diagonal), Horse (blockable L-jump), and Pawn. Captured pieces enter your reserve to drop back onto empty squares, and stalemate wins.',
@@ -55,10 +65,36 @@ export const CHESS_VARIANTS: VariantProfile[] = [
     name: 'Echo Chess',
     shortName: 'Echo',
     boardSize: 8,
+    cols: 8,
+    rows: 8,
     tagline: 'Capturers morph into prey',
     rulesSummary:
       'Whenever a non-King piece makes a capture, it transforms into the type of piece it just captured—turning every trade into a tactical puzzle.',
     accent: '#A970E8',
+  },
+  {
+    id: 'chess128',
+    name: '128-Square Chess',
+    shortName: '128-Sq (16×8)',
+    boardSize: 16,
+    cols: 16,
+    rows: 8,
+    tagline: '16×8 double-wide · 64 pieces',
+    rulesSummary:
+      'Double-wide 16×8 battlefield (128 squares, files a–p) with 32 pieces per side: 1 King, 3 Queens, 4 Rooks, 4 Bishops, 4 Knights, and 16 Pawns.',
+    accent: '#38B6A8',
+  },
+  {
+    id: 'chess256',
+    name: '256-Square Chess',
+    shortName: '256-Sq (16×16)',
+    boardSize: 16,
+    cols: 16,
+    rows: 16,
+    tagline: '16×16 mega board · 4-step pawns',
+    rulesSummary:
+      'Colossal 16×16 arena (256 squares, a1–p16) combining four full boards. Each side commands 32 pieces, and unmoved pawns can charge up to 4 squares forward on their first move.',
+    accent: '#E06B8B',
   },
 ];
 
@@ -72,6 +108,10 @@ export const VARIANT_MAP: Record<ChessVariant, VariantProfile> = CHESS_VARIANTS.
 
 export const STANDARD_INITIAL_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 export const TINYHOUSE_INITIAL_FEN = 'fuwk/3p/P3/KWUF[] w - - 0 1';
+export const CHESS128_INITIAL_FEN =
+  'rnbqnbrqkrbnqbnr/pppppppppppppppp/16/16/16/16/PPPPPPPPPPPPPPPP/RNBQNBRQKRBNQBNR w KQkq - 0 1';
+export const CHESS256_INITIAL_FEN =
+  'rnbqnbrqkrbnqbnr/pppppppppppppppp/16/16/16/16/16/16/16/16/16/16/16/16/PPPPPPPPPPPPPPPP/RNBQNBRQKRBNQBNR w KQkq - 0 1';
 
 const FILE_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
 
@@ -177,5 +217,13 @@ export function createInitialFenForVariant(variant: ChessVariant): string {
       return generateFischerChessFen();
     case 'tinyhouse':
       return TINYHOUSE_INITIAL_FEN;
+    case 'chess128':
+      return CHESS128_INITIAL_FEN;
+    case 'chess256':
+      return CHESS256_INITIAL_FEN;
   }
+}
+
+export function isBigBoardVariant(variant: ChessVariant): variant is 'chess128' | 'chess256' {
+  return variant === 'chess128' || variant === 'chess256';
 }

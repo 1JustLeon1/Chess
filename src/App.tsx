@@ -39,6 +39,11 @@ import {
   getTurnFromFen,
   parseVariantBoard,
 } from './engine/gameSession';
+import {
+  DEFAULT_CUSTOM_BOT_PROMPT,
+  buildCustomBotProfile,
+  compileCustomBotPrompt,
+} from './engine/customBotCompiler';
 import { getOpeningNameForFen } from './engine/openings';
 import type {
   AnyPieceSymbol,
@@ -202,9 +207,57 @@ export default function App() {
 
   const moveListEndRef = useRef<HTMLDivElement>(null);
 
-  const activeBot = BOT_MAP[botId];
-  const whiteBot = BOT_MAP[whiteBotId];
-  const blackBot = BOT_MAP[blackBotId];
+  const [customBotPrompt, setCustomBotPrompt] = useState<string>(() => {
+    try {
+      const raw = localStorage.getItem('grandmaster-arena-custom-bot-v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (typeof parsed.prompt === 'string' && parsed.prompt.trim()) return parsed.prompt;
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return DEFAULT_CUSTOM_BOT_PROMPT;
+  });
+  const [customBotName, setCustomBotName] = useState<string>(() => {
+    try {
+      const raw = localStorage.getItem('grandmaster-arena-custom-bot-v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (typeof parsed.name === 'string') return parsed.name;
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return '';
+  });
+
+  const customBotConfig = useMemo(
+    () => compileCustomBotPrompt(customBotPrompt, customBotName),
+    [customBotPrompt, customBotName],
+  );
+  const customBotConfigRef = useRef(customBotConfig);
+  useEffect(() => {
+    customBotConfigRef.current = customBotConfig;
+    try {
+      localStorage.setItem(
+        'grandmaster-arena-custom-bot-v1',
+        JSON.stringify({ prompt: customBotPrompt, name: customBotName }),
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [customBotConfig, customBotPrompt, customBotName]);
+
+  const customBotProfile = useMemo(() => buildCustomBotProfile(customBotConfig), [customBotConfig]);
+  const resolveBotProfile = useCallback(
+    (id: BotId) => (id === 'custom-ai' ? customBotProfile : BOT_MAP[id]),
+    [customBotProfile],
+  );
+
+  const activeBot = resolveBotProfile(botId);
+  const whiteBot = resolveBotProfile(whiteBotId);
+  const blackBot = resolveBotProfile(blackBotId);
   const activeVariant = VARIANT_MAP[variant];
 
   const clearBotTimer = useCallback(() => {
@@ -597,7 +650,15 @@ export default function App() {
     const jitterRatio = Math.random();
 
     engineClient
-      .getBotMove(fen, botToMove, historyFens, currentVariant, activeModifiers, currentSubMoves)
+      .getBotMove(
+        fen,
+        botToMove,
+        historyFens,
+        currentVariant,
+        activeModifiers,
+        currentSubMoves,
+        botToMove === 'custom-ai' ? customBotConfigRef.current : undefined,
+      )
       .then((res) => {
         if (sessionRef.current !== currentSession || !res) {
           setBotThinking(false);
@@ -1226,6 +1287,11 @@ export default function App() {
 
   const botSelectOptions = (
     <>
+      <optgroup label="Custom Prompt Bot">
+        <option value="custom-ai">
+          {customBotProfile.name} — {customBotProfile.eloLabel} (Custom Prompt)
+        </option>
+      </optgroup>
       <optgroup label="Standard Ladder (7 Bots)">
         {BOT_PROFILES.filter((b) => b.category === 'standard').map((b) => (
           <option key={b.id} value={b.id}>
@@ -1294,7 +1360,10 @@ export default function App() {
         <div
           className="flex items-stretch justify-center gap-3"
           style={{
-            height: 'min(calc(100dvh - 2.5rem), calc(100vw - 4.75rem))',
+            height:
+              variant === 'chess128'
+                ? 'min(calc(100dvh - 2.5rem), calc((100vw - 4.75rem) / 2))'
+                : 'min(calc(100dvh - 2.5rem), calc(100vw - 4.75rem))',
           }}
         >
           <div className="h-full shrink-0">
@@ -1311,9 +1380,12 @@ export default function App() {
           </div>
 
           <div
-            className="aspect-square h-full shrink-0"
+            className={`${variant === 'chess128' ? 'aspect-[2/1]' : 'aspect-square'} h-full shrink-0`}
             style={{
-              width: 'min(calc(100dvh - 2.5rem), calc(100vw - 4.75rem))',
+              width:
+                variant === 'chess128'
+                  ? 'min(calc((100dvh - 2.5rem) * 2), calc(100vw - 4.75rem))'
+                  : 'min(calc(100dvh - 2.5rem), calc(100vw - 4.75rem))',
             }}
           >
             <ChessBoard
@@ -1339,6 +1411,7 @@ export default function App() {
               lastMove={
                 displayedMove
                   ? {
+                      ply: displayedMove.ply,
                       from: displayedMove.from,
                       to: displayedMove.to,
                       classification: displayedMove.classification,
@@ -1362,7 +1435,16 @@ export default function App() {
           playerColor={playerColor}
           moves={moves}
           showMoveRatings={settings.showMoveRatings}
+          whitePieceColor={settings.whitePieceColor}
+          blackPieceColor={settings.blackPieceColor}
+          whiteSquareColor={settings.whiteSquareColor}
+          blackSquareColor={settings.blackSquareColor}
+          colorBrightness={settings.colorBrightness}
           onDismiss={() => setGameOverDismissed(true)}
+          onJumpToPly={(ply) => {
+            setViewPly(ply === moves.length ? null : ply);
+            setGameOverDismissed(true);
+          }}
           onRematch={() =>
             matchMode === 'bot-vs-bot'
               ? startBotVsBotMatch(whiteBotId, blackBotId, true, variant)
@@ -1472,6 +1554,12 @@ export default function App() {
             whiteBotId={whiteBotId}
             blackBotId={blackBotId}
             sideChoice={sideChoice}
+            customBotPrompt={customBotPrompt}
+            customBotName={customBotName}
+            customBotConfig={customBotConfig}
+            customBotProfile={customBotProfile}
+            onChangeCustomBotPrompt={setCustomBotPrompt}
+            onChangeCustomBotName={setCustomBotName}
             onChangeMode={handleSelectorModeChange}
             onSelectVariant={handleSelectorVariantChange}
             onToggleModifier={handleToggleModifier}
@@ -1484,9 +1572,17 @@ export default function App() {
             onStartBotVsBotMatch={(w, b, v) => startBotVsBotMatch(w, b, true, v ?? variant, modifiers)}
           />
         ) : (
-          <div className="max-w-[1280px] mx-auto px-4 sm:px-6 py-4 sm:py-5 flex flex-col lg:flex-row items-center lg:items-stretch justify-center gap-6">
+          <div className="max-w-[1320px] mx-auto px-4 sm:px-6 py-4 sm:py-5 flex flex-col lg:flex-row items-center lg:items-stretch justify-center gap-6">
             {/* Primary Focal Anchor: Board + Evaluation Bar */}
-            <div className="w-full max-w-[650px] lg:max-w-[min(68vh,640px)] flex flex-col justify-center shrink-0">
+            <div
+              className={`w-full flex flex-col justify-center shrink-0 ${
+                variant === 'chess128'
+                  ? 'max-w-[820px] lg:max-w-[780px]'
+                  : variant === 'chess256'
+                    ? 'max-w-[740px] lg:max-w-[min(78vh,740px)]'
+                    : 'max-w-[650px] lg:max-w-[min(68vh,640px)]'
+              }`}
+            >
               {renderPlayerStrip(topSide)}
 
               <div className="flex items-stretch gap-2.5">
@@ -1529,6 +1625,7 @@ export default function App() {
                     lastMove={
                       displayedMove
                         ? {
+                            ply: displayedMove.ply,
                             from: displayedMove.from,
                             to: displayedMove.to,
                             classification: displayedMove.classification,
@@ -1546,7 +1643,15 @@ export default function App() {
             </div>
 
             {/* Right Match Sidebar */}
-            <aside className="w-full max-w-[650px] lg:w-[370px] xl:w-[400px] flex flex-col rounded-2xl bg-[#1E1C19] border border-[#E8E4DC]/10 overflow-hidden lg:max-h-[calc(min(68vh,640px)+110px)]">
+            <aside
+              className={`w-full max-w-[650px] lg:w-[370px] xl:w-[400px] flex flex-col rounded-2xl bg-[#1E1C19] border border-[#E8E4DC]/10 overflow-hidden ${
+                variant === 'chess128'
+                  ? 'lg:max-h-[560px]'
+                  : variant === 'chess256'
+                    ? 'lg:max-h-[calc(min(78vh,740px)+110px)]'
+                    : 'lg:max-h-[calc(min(68vh,640px)+110px)]'
+              }`}
+            >
               {/* Match Mode + Variant + Quick Bot Switcher Header */}
               <div className="px-4 py-3 border-b border-[#E8E4DC]/10 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
@@ -1702,6 +1807,26 @@ export default function App() {
                     >
                       {botSelectOptions}
                     </select>
+                  </div>
+                )}
+
+                {((!isBotVsBot && botId === 'custom-ai') ||
+                  (isBotVsBot && (whiteBotId === 'custom-ai' || blackBotId === 'custom-ai'))) && (
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-[#C7C0B5] bg-[#24211D] border border-[#C69C53]/25 rounded-lg px-2.5 py-1.5">
+                    <span className="truncate">
+                      <span className="text-[#C69C53] font-semibold">Prompt:</span>{' '}
+                      {customBotConfig.traits.slice(0, 3).join(' · ')}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSetupTab('setup');
+                        setActiveView('opponents');
+                      }}
+                      className="text-[#C69C53] hover:text-[#E2BC72] font-medium whitespace-nowrap shrink-0"
+                    >
+                      Edit
+                    </button>
                   </div>
                 )}
               </div>
@@ -1878,15 +2003,26 @@ export default function App() {
                           ? `${liveTurn === 'w' ? 'White' : 'Black'} · Move ${3 - subMovesLeft} of 2`
                           : currentOpening ?? activeVariant.name}
                   </span>
-                  {!isLiveView && (
-                    <button
-                      type="button"
-                      onClick={() => setViewPly(null)}
-                      className="text-[#C69C53] hover:text-[#DDB46B] font-medium whitespace-nowrap shrink-0"
-                    >
-                      Back to live
-                    </button>
-                  )}
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    {!isLiveView && (
+                      <button
+                        type="button"
+                        onClick={() => setViewPly(null)}
+                        className="text-[#C69C53] hover:text-[#DDB46B] font-medium whitespace-nowrap shrink-0"
+                      >
+                        Back to live
+                      </button>
+                    )}
+                    {gameOver && gameOverDismissed && (
+                      <button
+                        type="button"
+                        onClick={() => setGameOverDismissed(false)}
+                        className="text-[#81B64C] hover:text-[#98CE62] font-semibold whitespace-nowrap shrink-0"
+                      >
+                        Game Review
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -1906,17 +2042,21 @@ export default function App() {
                     <p className="text-xs text-[#7D776E] mt-1.5 leading-relaxed">
                       {variant === 'tinyhouse'
                         ? '4×4 board: Wazir steps 1 orthogonal, Fers steps 1 diagonal, Horse leaps an L-shape (blockable). Click captured pieces in your reserve to drop them. Stalemate wins!'
-                        : variant === 'echo'
-                          ? 'Echo Chess: whenever a non-King piece makes a capture, it transforms into the piece it just took.'
-                          : variant === 'fischer'
-                            ? 'Fischer 960: click your King then click your castling Rook (or g/c square) to castle.'
-                            : isBotVsBot
-                              ? botMatchPaused
-                                ? 'Choose your variant and both bots, then click Start Bot Match.'
-                                : 'Watch both bots play automatically, or enter Fullscreen for a pure board view.'
-                              : `Click or drag any piece to play.${
-                                  settings.allowPremoves ? ' Queue premoves during the bot’s turn.' : ''
-                                }`}
+                        : variant === 'chess128'
+                          ? '128-Square Chess (16×8): double-wide battlefield with 3 Queens, 4 Rooks, 4 Bishops, 4 Knights, and 16 Pawns per side.'
+                          : variant === 'chess256'
+                            ? '256-Square Chess (16×16): colossal 16×16 arena. Pawns may sprint up to 4 squares on their opening move, with en passant along the path.'
+                            : variant === 'echo'
+                              ? 'Echo Chess: whenever a non-King piece makes a capture, it transforms into the piece it just took.'
+                              : variant === 'fischer'
+                                ? 'Fischer 960: click your King then click your castling Rook (or g/c square) to castle.'
+                                : isBotVsBot
+                                  ? botMatchPaused
+                                    ? 'Choose your variant and both bots, then click Start Bot Match.'
+                                    : 'Watch both bots play automatically, or enter Fullscreen for a pure board view.'
+                                  : `Click or drag any piece to play.${
+                                      settings.allowPremoves ? ' Queue premoves during the bot’s turn.' : ''
+                                    }`}
                     </p>
                   </div>
                 ) : (
@@ -2136,7 +2276,16 @@ export default function App() {
         playerColor={playerColor}
         moves={moves}
         showMoveRatings={settings.showMoveRatings}
+        whitePieceColor={settings.whitePieceColor}
+        blackPieceColor={settings.blackPieceColor}
+        whiteSquareColor={settings.whiteSquareColor}
+        blackSquareColor={settings.blackSquareColor}
+        colorBrightness={settings.colorBrightness}
         onDismiss={() => setGameOverDismissed(true)}
+        onJumpToPly={(ply) => {
+          setViewPly(ply === moves.length ? null : ply);
+          setGameOverDismissed(true);
+        }}
         onRematch={() =>
           matchMode === 'bot-vs-bot'
             ? startBotVsBotMatch(whiteBotId, blackBotId, true, variant)

@@ -1,4 +1,14 @@
-import type { BotId, BotMoveResponse, ChessVariant, EvalScore, GameModifierId, MoveClassification } from '../types/chess';
+import type {
+  BotId,
+  BotMoveResponse,
+  ChessVariant,
+  CustomBotConfig,
+  EvalScore,
+  GameModifierId,
+  MoveClassification,
+} from '../types/chess';
+import type { PieceSymbol } from 'chess.js';
+import { DEFAULT_CUSTOM_BOT_PROMPT, compileCustomBotPrompt } from './customBotCompiler';
 import { generateCheatMove } from './cheatGpt';
 import {
   FastChessEngine,
@@ -6,6 +16,7 @@ import {
   FLAG_CAPTURE,
   FLAG_CASTLE,
   FLAG_EP,
+  FLAG_QCASTLE,
   MATE_SCORE,
   moveFrom,
   moveTo,
@@ -30,6 +41,20 @@ import {
   thMoveToUci,
   type ThRootMoveEval,
 } from './tinyhouseEngine';
+import {
+  BigBoardEngine,
+  BIG_FLAG_CAPTURE,
+  BIG_FLAG_QCASTLE,
+  BIG_MATE_SCORE,
+  bigMoveFlags,
+  bigMoveFrom,
+  bigMoveTo,
+  bigSqToAlg,
+  generateBigBoardCheatMove,
+  type BigBoardVariant,
+  type BigRootMoveEval,
+} from './bigBoardEngine';
+import { isBigBoardVariant } from '../data/variants';
 import { getBookOptions, isBookMove, simplifyFen } from './openings';
 
 const PIECE_VALUES = [0, 100, 320, 330, 500, 900, 20000];
@@ -45,6 +70,7 @@ const REPETITION_AVOIDING_BOTS = new Set<BotId>([
   'the-sinister',
   'worst-fish',
   'cheat-gpt',
+  'custom-ai',
 ]);
 
 function gaussianRandom(): number {
@@ -97,11 +123,46 @@ function buildSeenPositions(fen: string, variant: ChessVariant, historyFens?: st
   return counts;
 }
 
-function pickWithNoise<T extends { score: number }>(root: T[], sigmaCp: number): T {
+/**
+ * Maps raw search scores onto a noise-compatible centipawn scale so each ply of
+ * forced mate distance is worth 500 cp (1000 cp per full move) instead of just 1-2 raw points.
+ * Prevents Elo bots from randomly shuffling slower M4 waiting moves over M1/M2/M3 forced mates.
+ */
+function scaleScoreForNoise(score: number, mateScore: number): number {
+  if (score > mateScore - 200) {
+    const plies = Math.max(1, mateScore - score);
+    return 25000 - plies * 500;
+  }
+  if (score < -mateScore + 200) {
+    const plies = Math.max(1, mateScore + score);
+    return -25000 + plies * 500;
+  }
+  return score;
+}
+
+function pickWithNoise<T extends { score: number }>(
+  root: T[],
+  sigmaCp: number,
+  mateScore: number = MATE_SCORE,
+): T {
+  // Strong bots (1500+ Elo, sigma <= 70) ALWAYS convert the strictly fastest forced checkmate
+  // instead of shuffling slower waiting moves!
+  if (root.length > 0 && root[0].score > mateScore - 200 && sigmaCp <= 70) {
+    const fastestScore = root[0].score;
+    const fastest = root.filter((r) => r.score >= fastestScore);
+    if (fastest.length === 1 || sigmaCp <= 12) {
+      return fastest[0];
+    }
+    // Among tied fastest mates, prefer the top forcing move(s)
+    const pool = fastest.slice(0, Math.min(3, fastest.length));
+    return pool[Math.floor(Math.random() * pool.length)];
+  }
+
   let best = root[0];
   let bestNoisy = -Infinity;
   for (const r of root) {
-    const noisy = r.score + gaussianRandom() * sigmaCp;
+    const base = scaleScoreForNoise(r.score, mateScore);
+    const noisy = base + gaussianRandom() * sigmaCp;
     if (noisy > bestNoisy) {
       bestNoisy = noisy;
       best = r;
@@ -153,6 +214,29 @@ function filterRepetitionMoves8x8(
   return pool.map((a) => a.item);
 }
 
+function pieceVal8x8(pieceType: number, isRoyalQueen: boolean): number {
+  if (isRoyalQueen) {
+    if (pieceType === 6) return 160;
+    if (pieceType === 5) return 10000;
+  }
+  return PIECE_VALUES[pieceType] ?? 0;
+}
+
+function resolveMoveDest8x8(
+  engine: FastChessEngine,
+  from: number,
+  to: number,
+  flags: number,
+  moverSide: number,
+): number {
+  if ((flags & FLAG_CASTLE) !== 0) return moverSide === 1 ? engine.wkSq : engine.bkSq;
+  if ((flags & FLAG_QCASTLE) !== 0) {
+    const isKs = (to & 7) > (from & 7);
+    return (from & 0x70) | (isKs ? 5 : 1);
+  }
+  return to;
+}
+
 /** Finds the lowest-value piece of `bySide` currently attacking `targetSq` on an 8x8 board */
 function findLowestAttacker8x8(
   engine: FastChessEngine,
@@ -161,9 +245,10 @@ function findLowestAttacker8x8(
 ): { pieceType: number; sq: number } | null {
   const b = engine.board;
   const maxStep = engine.hasMod('max-range-3') ? 3 : 7;
+  const isRQ = engine.hasMod('queen-is-royal');
   let best: { pieceType: number; sq: number } | null = null;
   const consider = (pieceType: number, sq: number) => {
-    if (!best || PIECE_VALUES[pieceType] < PIECE_VALUES[best.pieceType]) {
+    if (!best || pieceVal8x8(pieceType, isRQ) < pieceVal8x8(best.pieceType, isRQ)) {
       best = { pieceType, sq };
     }
   };
@@ -333,17 +418,20 @@ function evaluateSacrificeAndTactics(
     };
   }
 
-  const destSq = (flags & 4) !== 0 ? (side === 1 ? engine.wkSq : engine.bkSq) : to;
+  const isRQ = engine.hasMod('queen-is-royal');
+  const destSq = resolveMoveDest8x8(engine, from, to, flags, side);
   const pieceOnDest = Math.abs(engine.board[destSq]);
   const givesCheck = engine.isInCheck(-side);
   const enemyAtt = findLowestAttacker8x8(engine, destSq, -side);
-  const enemyLowestAttacker = enemyAtt ? PIECE_VALUES[enemyAtt.pieceType] : 0;
+  const enemyLowestAttacker = enemyAtt ? pieceVal8x8(enemyAtt.pieceType, isRQ) : 0;
   const friendlyDefended = engine.isSquareAttacked(destSq, side);
 
-  const movedVal = PIECE_VALUES[pieceOnDest];
-  const capVal = PIECE_VALUES[capturedPiece];
+  const movedVal = pieceVal8x8(pieceOnDest, isRQ);
+  const capVal = pieceVal8x8(capturedPiece, isRQ);
 
-  if (pieceOnDest >= 2 && pieceOnDest <= 5 && enemyAtt) {
+  // Under Royal Queen, the Queen is royal (never a capturable sacrifice), while the King is a ~160cp piece
+  const isSacCandidatePiece = isRQ ? pieceOnDest >= 2 && pieceOnDest <= 4 : pieceOnDest >= 2 && pieceOnDest <= 5;
+  if (isSacCandidatePiece && enemyAtt) {
     const immediateGain = capVal;
     const immediateLoss = friendlyDefended ? Math.max(0, movedVal - enemyLowestAttacker) : movedVal;
     const netStaticRisk = immediateLoss - immediateGain;
@@ -368,15 +456,17 @@ function evaluateSacrificeAndTactics(
       for (let f = 0; f < 8; f++) {
         const sq = (r << 4) | f;
         const p = engine.board[sq];
-        if (side === 1 ? p >= 2 && p <= 5 : p <= -2 && p >= -5) {
-          const val = PIECE_VALUES[Math.abs(p)];
+        const absP = Math.abs(p);
+        const ownSacable = p * side > 0 && (isRQ ? absP >= 2 && absP <= 4 : absP >= 2 && absP <= 5);
+        if (ownSacable) {
+          const val = pieceVal8x8(absP, isRQ);
           const att = findLowestAttacker8x8(engine, sq, -side);
-          const attVal = att ? PIECE_VALUES[att.pieceType] : 0;
+          const attVal = att ? pieceVal8x8(att.pieceType, isRQ) : 0;
           if (att && (attVal < val - 150 || !engine.isSquareAttacked(sq, side))) {
             if (val - capVal >= 180 && val - capVal > sacValue) {
               isSacrifice = true;
               sacValue = val - capVal;
-              sacPieceName = PIECE_NAMES_8X8[Math.abs(p)];
+              sacPieceName = PIECE_NAMES_8X8[absP];
               sacSquare = sqToAlg(sq);
               attackerPieceName = PIECE_NAMES_8X8[att.pieceType];
               attackerSquare = sqToAlg(att.sq);
@@ -389,14 +479,28 @@ function evaluateSacrificeAndTactics(
   }
 
   if (givesCheck) tacticBonus += 55;
-  const enemyKingSq = side === 1 ? engine.bkSq : engine.wkSq;
-  const ekR = enemyKingSq >> 4;
-  const ekF = enemyKingSq & 7;
-  const toR = destSq >> 4;
-  const toF = destSq & 7;
-  const distToEnemyKing = Math.max(Math.abs(ekR - toR), Math.abs(ekF - toF));
-  if (distToEnemyKing <= 2 && pieceOnDest >= 2 && pieceOnDest <= 5) {
-    tacticBonus += 40;
+  let enemyRoyalSq = side === 1 ? engine.bkSq : engine.wkSq;
+  if (isRQ) {
+    enemyRoyalSq = -1;
+    const eq = side === 1 ? -5 : 5;
+    for (let r = 0; r < 8 && enemyRoyalSq < 0; r++) {
+      for (let f = 0; f < 8; f++) {
+        if (engine.board[(r << 4) | f] === eq) {
+          enemyRoyalSq = (r << 4) | f;
+          break;
+        }
+      }
+    }
+  }
+  if (enemyRoyalSq >= 0) {
+    const ekR = enemyRoyalSq >> 4;
+    const ekF = enemyRoyalSq & 7;
+    const toR = destSq >> 4;
+    const toF = destSq & 7;
+    const distToEnemyRoyal = Math.max(Math.abs(ekR - toR), Math.abs(ekF - toF));
+    if (distToEnemyRoyal <= 2 && pieceOnDest >= 2 && pieceOnDest <= 5) {
+      tacticBonus += 40;
+    }
   }
 
   let attackedTargets = 0;
@@ -446,8 +550,9 @@ function evaluateAggressionIndex(engine: FastChessEngine, move: number, side: nu
   if (engine.isTerminalWin(side)) score += 600;
   if (engine.isRoyalInCheck(-side)) score += 135;
 
+  const isRQ = engine.hasMod('queen-is-royal');
   const enemyKingSq = side === 1 ? engine.bkSq : engine.wkSq;
-  if (enemyKingSq >= 0) {
+  if (!isRQ && enemyKingSq >= 0) {
     const ekR = enemyKingSq >> 4;
     const ekF = enemyKingSq & 7;
     let kingRingControl = 0;
@@ -477,8 +582,8 @@ function evaluateAggressionIndex(engine: FastChessEngine, move: number, side: nu
     }
   }
 
-  // Under Royal Queen, The Sinister relentlessly hunts the opposing Queen!
-  if (engine.hasMod('queen-is-royal')) {
+  // Under Royal Queen, The Sinister relentlessly hunts the opposing Royal Queen!
+  if (isRQ) {
     const enemyQueen = side === 1 ? -5 : 5;
     for (let r = 0; r < 8; r++) {
       for (let f = 0; f < 8; f++) {
@@ -504,7 +609,8 @@ function evaluateAggressionIndex(engine: FastChessEngine, move: number, side: nu
     } else if (engine.variant === 'echo' && movingPiece !== 6) {
       score += 24 + (PIECE_VALUES[capturedPiece] - PIECE_VALUES[movingPiece]) * 0.12;
     } else {
-      score += (engine.hasMod('extinction') ? 75 : 28) + PIECE_VALUES[capturedPiece] * 0.04;
+      const capVal = isRQ && capturedPiece === 6 ? 160 : PIECE_VALUES[capturedPiece];
+      score += (engine.hasMod('extinction') ? 75 : 28) + capVal * 0.04;
     }
   }
   if (movePromo(move) && !movedOpponent) score += 90;
@@ -776,6 +882,7 @@ function chooseTinyhouseBotMove(
   historyFens?: string[],
   modifiers: GameModifierId[] = [],
   subMovesLeft?: number,
+  customConfig?: CustomBotConfig,
 ): BotMoveResponse | null {
   th.loadFen(fen, historyFens, modifiers, subMovesLeft);
   const side = th.turn;
@@ -812,11 +919,11 @@ function chooseTinyhouseBotMove(
       if (isCaptureKing && root.length > 1 && Math.random() < 0.3) {
         const nonKingCaps = root.filter((r) => r.score < TH_MATE_SCORE - 200);
         if (nonKingCaps.length > 0) {
-          const chosen = pickWithNoise(nonKingCaps, 340);
+          const chosen = pickWithNoise(nonKingCaps, 340, TH_MATE_SCORE);
           return { kind: 'normal', uci: chosen.uci, evalAfter: scoreToEval(chosen.scoreWhite, chosen.mate) };
         }
       }
-      const chosen = pickWithNoise(root, 320);
+      const chosen = pickWithNoise(root, 320, TH_MATE_SCORE);
       return { kind: 'normal', uci: chosen.uci, evalAfter: scoreToEval(chosen.scoreWhite, chosen.mate) };
     }
 
@@ -824,7 +931,7 @@ function chooseTinyhouseBotMove(
       const raw = th.searchAllRootMoves(2 + extraDepth, 130);
       if (raw.length === 0) return null;
       const root = filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId);
-      const chosen = pickWithNoise(root, 150);
+      const chosen = pickWithNoise(root, 150, TH_MATE_SCORE);
       return { kind: 'normal', uci: chosen.uci, evalAfter: scoreToEval(chosen.scoreWhite, chosen.mate) };
     }
 
@@ -832,7 +939,7 @@ function chooseTinyhouseBotMove(
       const raw = th.searchAllRootMoves(3 + extraDepth, 210);
       if (raw.length === 0) return null;
       const root = filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId);
-      const chosen = pickWithNoise(root, 65);
+      const chosen = pickWithNoise(root, 65, TH_MATE_SCORE);
       return { kind: 'normal', uci: chosen.uci, evalAfter: scoreToEval(chosen.scoreWhite, chosen.mate) };
     }
 
@@ -840,7 +947,7 @@ function chooseTinyhouseBotMove(
       const raw = th.searchAllRootMoves(4 + extraDepth, 320);
       if (raw.length === 0) return null;
       const root = filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId);
-      const chosen = pickWithNoise(root, 22);
+      const chosen = pickWithNoise(root, 22, TH_MATE_SCORE);
       return { kind: 'normal', uci: chosen.uci, evalAfter: scoreToEval(chosen.scoreWhite, chosen.mate) };
     }
 
@@ -848,7 +955,7 @@ function chooseTinyhouseBotMove(
       const raw = th.searchAllRootMoves(5 + extraDepth, 500);
       if (raw.length === 0) return null;
       const root = filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId);
-      const chosen = pickWithNoise(root, 8);
+      const chosen = pickWithNoise(root, 8, TH_MATE_SCORE);
       return { kind: 'normal', uci: chosen.uci, evalAfter: scoreToEval(chosen.scoreWhite, chosen.mate) };
     }
 
@@ -866,7 +973,7 @@ function chooseTinyhouseBotMove(
       const root = filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId);
       const bestScore = root[0].score;
       const candidates = root.filter((r) =>
-        bestScore > TH_MATE_SCORE - 200 ? r.score > TH_MATE_SCORE - 200 : bestScore - r.score <= 55,
+        bestScore > TH_MATE_SCORE - 200 ? r.score >= bestScore : bestScore - r.score <= 55,
       );
       let bestCand = candidates[0];
       let bestRank = -Infinity;
@@ -888,7 +995,7 @@ function chooseTinyhouseBotMove(
       const root = filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId);
       const bestScore = root[0].score;
       const candidates = root.filter((r) =>
-        bestScore > TH_MATE_SCORE - 200 ? r.score > TH_MATE_SCORE - 200 : bestScore - r.score <= 48,
+        bestScore > TH_MATE_SCORE - 200 ? r.score >= bestScore : bestScore - r.score <= 48,
       );
       let bestCand = candidates[0];
       let bestAgg = -Infinity;
@@ -987,14 +1094,1273 @@ function chooseTinyhouseBotMove(
       const raw = th.searchAllRootMoves(2, 110);
       if (raw.length === 0) return null;
       const root = filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId);
-      const chosen = pickWithNoise(root, 200);
+      const chosen = pickWithNoise(root, 200, TH_MATE_SCORE);
       return { kind: 'normal', uci: chosen.uci, evalAfter: scoreToEval(chosen.scoreWhite, chosen.mate) };
+    }
+
+    case 'custom-ai': {
+      const cfg = customConfig ?? compileCustomBotPrompt(DEFAULT_CUSTOM_BOT_PROMPT);
+      if (cfg.cheatChance > 0 && !isDouble && Math.random() < cfg.cheatChance) {
+        const cheat = generateCheatMove(fen, seenPositions, 'tinyhouse', modifiers);
+        if (cheat) {
+          th.loadFen(cheat.fenAfter, historyFens, modifiers);
+          const evalTop = th.searchBestMove(3, 100);
+          cheat.evalAfter = evalTop
+            ? scoreToEval(evalTop.scoreWhite, evalTop.mate)
+            : { cp: th.evaluate() * th.turn, mate: null };
+          return cheat;
+        }
+      }
+      const depth = cfg.targetElo >= 2500 ? 5 : cfg.targetElo >= 1600 ? 4 : cfg.targetElo >= 900 ? 3 : 2;
+      const raw = th.searchAllRootMoves(depth, 240);
+      if (raw.length === 0) return null;
+      const root = cfg.targetQuality === 'draw' ? raw : filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId);
+      const picked = selectCustomMoveGeneric(root, cfg, TH_MATE_SCORE, (cand) => {
+        let bonus = 0;
+        const isCap = thMoveIsCapture(cand.move);
+        if (isCap && cfg.tradePreference !== 0) bonus += cfg.tradePreference * 35;
+        if (th.makeMove(cand.move)) {
+          if (th.isInCheck(-side)) bonus += cfg.checkWeight * 90 + Math.max(0, cfg.aggression) * 35;
+          th.popRepetition();
+          th.unmakeMove(cand.move);
+        }
+        return bonus;
+      });
+      return { kind: 'normal', uci: picked.uci, evalAfter: scoreToEval(picked.scoreWhite, picked.mate) };
     }
   }
 }
 
 // ============================================================================
-// MAIN BOT MOVE DISPATCHER (ALL 12 BOTS × ALL 5 VARIANTS × ALL 12 MODIFIERS)
+// BIG BOARD BOT AI (128-SQUARE 16x8 & 256-SQUARE 16x16 — ALL 12 BOTS)
+// ============================================================================
+
+function filterRepetitionMovesBigBoard(
+  big: BigBoardEngine,
+  root: BigRootMoveEval[],
+  seenPositions: Map<string, number>,
+  botId: BotId,
+): BigRootMoveEval[] {
+  if (!REPETITION_AVOIDING_BOTS.has(botId) || root.length <= 1) return root;
+  const nonRepeating: BigRootMoveEval[] = [];
+  for (const r of root) {
+    if (big.makeMove(r.move)) {
+      const nextKey = big.toFen().split(/\s+/).slice(0, 4).join(' ');
+      big.unmakeMove(r.move);
+      if ((seenPositions.get(nextKey) ?? 0) === 0) {
+        nonRepeating.push(r);
+      }
+    }
+  }
+  return nonRepeating.length > 0 ? nonRepeating : root;
+}
+
+function chooseBigBoardBotMove(
+  big: BigBoardEngine,
+  fen: string,
+  variant: BigBoardVariant,
+  botId: BotId,
+  historyFens?: string[],
+  modifiers: GameModifierId[] = [],
+  subMovesLeft?: number,
+  customConfig?: CustomBotConfig,
+): BotMoveResponse | null {
+  big.loadFen(fen, variant, historyFens, modifiers, subMovesLeft);
+  const side = big.turn;
+  const seenPositions = buildSeenPositions(fen, variant, historyFens);
+  const isCaptureKing = modifiers.includes('capture-king');
+  const isDouble = modifiers.includes('double-move');
+
+  switch (botId) {
+    case 'elo-100': {
+      const root = big.searchAllRootMoves(1, 70);
+      if (root.length === 0) return null;
+      if (isCaptureKing && root.length > 1 && Math.random() < 0.72) {
+        const nonKingCaps = root.filter((r) => r.score < BIG_MATE_SCORE - 200);
+        const pool = nonKingCaps.length > 0 ? nonKingCaps : root;
+        const pick = pool[Math.floor(Math.random() * pool.length)];
+        return { kind: 'normal', uci: pick.uci, evalAfter: scoreToEval(pick.scoreWhite, pick.mate) };
+      }
+      const pick =
+        Math.random() < 0.75
+          ? root[Math.floor(Math.random() * root.length)]
+          : root[Math.min(root.length - 1, Math.floor(root.length * (0.4 + Math.random() * 0.6)))];
+      return { kind: 'normal', uci: pick.uci, evalAfter: scoreToEval(pick.scoreWhite, pick.mate) };
+    }
+
+    case 'elo-500': {
+      const root = big.searchAllRootMoves(1, 90);
+      if (root.length === 0) return null;
+      const chosen = pickWithNoise(root, 360, BIG_MATE_SCORE);
+      return { kind: 'normal', uci: chosen.uci, evalAfter: scoreToEval(chosen.scoreWhite, chosen.mate) };
+    }
+
+    case 'elo-1000': {
+      const raw = big.searchAllRootMoves(1, 140);
+      if (raw.length === 0) return null;
+      const root = filterRepetitionMovesBigBoard(big, raw, seenPositions, botId);
+      const chosen = pickWithNoise(root, 170, BIG_MATE_SCORE);
+      return { kind: 'normal', uci: chosen.uci, evalAfter: scoreToEval(chosen.scoreWhite, chosen.mate) };
+    }
+
+    case 'elo-1500': {
+      const raw = big.searchAllRootMoves(2, 220);
+      if (raw.length === 0) return null;
+      const root = filterRepetitionMovesBigBoard(big, raw, seenPositions, botId);
+      const chosen = pickWithNoise(root, 65, BIG_MATE_SCORE);
+      return { kind: 'normal', uci: chosen.uci, evalAfter: scoreToEval(chosen.scoreWhite, chosen.mate) };
+    }
+
+    case 'elo-2000': {
+      const raw = big.searchAllRootMoves(2, 340);
+      if (raw.length === 0) return null;
+      const root = filterRepetitionMovesBigBoard(big, raw, seenPositions, botId);
+      const chosen = pickWithNoise(root, 24, BIG_MATE_SCORE);
+      return { kind: 'normal', uci: chosen.uci, evalAfter: scoreToEval(chosen.scoreWhite, chosen.mate) };
+    }
+
+    case 'elo-2500': {
+      const raw = big.searchAllRootMoves(3, 460);
+      if (raw.length === 0) return null;
+      const root = filterRepetitionMovesBigBoard(big, raw, seenPositions, botId);
+      const chosen = pickWithNoise(root, 8, BIG_MATE_SCORE);
+      return { kind: 'normal', uci: chosen.uci, evalAfter: scoreToEval(chosen.scoreWhite, chosen.mate) };
+    }
+
+    case 'stockfish': {
+      const raw = big.searchAllRootMoves(3, 620);
+      if (raw.length === 0) return null;
+      const root = filterRepetitionMovesBigBoard(big, raw, seenPositions, botId);
+      const best = root[0];
+      return { kind: 'normal', uci: best.uci, evalAfter: scoreToEval(best.scoreWhite, best.mate) };
+    }
+
+    case 'mr-brilliant': {
+      const raw = big.searchAllRootMoves(3, 500);
+      if (raw.length === 0) return null;
+      const root = filterRepetitionMovesBigBoard(big, raw, seenPositions, botId);
+      const bestScore = root[0].score;
+      const candidates = root.filter((r) =>
+        bestScore > BIG_MATE_SCORE - 200 ? r.score >= bestScore : bestScore - r.score <= 55,
+      );
+      let bestCand = candidates[0];
+      let bestRank = -Infinity;
+      for (const cand of candidates) {
+        const fromSq = bigMoveFrom(cand.move);
+        const toSq = bigMoveTo(cand.move);
+        const movedVal = PIECE_VALUES[Math.abs(big.board[fromSq])] || 100;
+        const capVal = PIECE_VALUES[Math.abs(big.board[toSq])] || 0;
+        let sacBonus = 0;
+        if (big.makeMove(cand.move)) {
+          if (movedVal >= 300 && movedVal > capVal && big.isSquareAttacked(toSq, -side)) {
+            sacBonus += 500 + movedVal * 0.4;
+          }
+          if (!big.isNoCheckMode() && big.isRoyalInCheck(-side)) sacBonus += 160;
+          big.unmakeMove(cand.move);
+        }
+        const rank = sacBonus - Math.max(0, bestScore - cand.score) * 3.2;
+        if (rank > bestRank) {
+          bestRank = rank;
+          bestCand = cand;
+        }
+      }
+      return { kind: 'normal', uci: bestCand.uci, evalAfter: scoreToEval(bestCand.scoreWhite, bestCand.mate) };
+    }
+
+    case 'the-sinister': {
+      const raw = big.searchAllRootMoves(3, 500);
+      if (raw.length === 0) return null;
+      const root = filterRepetitionMovesBigBoard(big, raw, seenPositions, botId);
+      const bestScore = root[0].score;
+      const candidates = root.filter((r) =>
+        bestScore > BIG_MATE_SCORE - 200 ? r.score >= bestScore : bestScore - r.score <= 48,
+      );
+      let bestCand = candidates[0];
+      let bestAgg = -Infinity;
+      const oppKSq = side === 1 ? big.bkSq : big.wkSq;
+      const oppKR = oppKSq >= 0 ? oppKSq >> 4 : 0;
+      const oppKF = oppKSq >= 0 ? oppKSq & 15 : 8;
+      for (const cand of candidates) {
+        const toSq = bigMoveTo(cand.move);
+        const isCap = (bigMoveFlags(cand.move) & BIG_FLAG_CAPTURE) !== 0;
+        let agg = isCap ? 80 : 0;
+        const distK = Math.abs((toSq >> 4) - oppKR) + Math.abs((toSq & 15) - oppKF);
+        agg += Math.max(0, 14 - distK) * 8;
+        if (big.makeMove(cand.move)) {
+          if (!big.isNoCheckMode() && big.isRoyalInCheck(-side)) agg += 220;
+          big.unmakeMove(cand.move);
+        }
+        const score = agg * 2.2 - Math.max(0, bestScore - cand.score) * 3.8;
+        if (score > bestAgg) {
+          bestAgg = score;
+          bestCand = cand;
+        }
+      }
+      return { kind: 'normal', uci: bestCand.uci, evalAfter: scoreToEval(bestCand.scoreWhite, bestCand.mate) };
+    }
+
+    case 'worst-fish': {
+      const raw = big.searchAllRootMoves(2, 260);
+      if (raw.length === 0) return null;
+      const root = filterRepetitionMovesBigBoard(big, raw, seenPositions, botId);
+      let chosen = root[root.length - 1];
+      let worstGoal = -Infinity;
+      for (const cand of root) {
+        let goal =
+          cand.score < -BIG_MATE_SCORE + 200
+            ? 500_000 - (BIG_MATE_SCORE + cand.score) * 2000
+            : cand.score > BIG_MATE_SCORE - 200
+              ? -1_000_000
+              : -cand.score * 2;
+        const toSq = bigMoveTo(cand.move);
+        const fromVal = PIECE_VALUES[Math.abs(big.board[bigMoveFrom(cand.move)])] || 100;
+        if (big.makeMove(cand.move)) {
+          if (big.isSquareAttacked(toSq, -side) && fromVal >= 300) goal += fromVal * 0.9;
+          big.unmakeMove(cand.move);
+        }
+        if (goal > worstGoal) {
+          worstGoal = goal;
+          chosen = cand;
+        }
+      }
+      return { kind: 'normal', uci: chosen.uci, evalAfter: scoreToEval(chosen.scoreWhite, chosen.mate) };
+    }
+
+    case 'draw-fish': {
+      const root = big.searchAllRootMoves(2, 300);
+      if (root.length === 0) return null;
+      let chosen = root[0];
+      let bestDist = Infinity;
+      for (const cand of root) {
+        let dist = Math.abs(cand.scoreWhite);
+        if (Math.abs(cand.scoreWhite) > BIG_MATE_SCORE - 200) dist += 100_000;
+        if (dist < bestDist) {
+          bestDist = dist;
+          chosen = cand;
+        }
+      }
+      return { kind: 'normal', uci: chosen.uci, evalAfter: scoreToEval(chosen.scoreWhite, chosen.mate) };
+    }
+
+    case 'cheat-gpt': {
+      const plyCount = historyFens ? historyFens.length : 0;
+      const cheatChance = plyCount < 2 ? 0.25 : 0.44;
+      if (!isDouble && Math.random() < cheatChance) {
+        const cheat = generateBigBoardCheatMove(fen, variant, modifiers);
+        if (cheat) return cheat;
+      }
+      const raw = big.searchAllRootMoves(1, 130);
+      if (raw.length === 0) return null;
+      const root = filterRepetitionMovesBigBoard(big, raw, seenPositions, botId);
+      const chosen = pickWithNoise(root, 220, BIG_MATE_SCORE);
+      return { kind: 'normal', uci: chosen.uci, evalAfter: scoreToEval(chosen.scoreWhite, chosen.mate) };
+    }
+
+    case 'custom-ai': {
+      const cfg = customConfig ?? compileCustomBotPrompt(DEFAULT_CUSTOM_BOT_PROMPT);
+      if (cfg.cheatChance > 0 && !isDouble && Math.random() < cfg.cheatChance) {
+        const cheat = generateBigBoardCheatMove(fen, variant, modifiers);
+        if (cheat) return cheat;
+      }
+      const depth = cfg.targetElo >= 2400 ? 3 : cfg.targetElo >= 1200 ? 2 : 1;
+      const budget = cfg.targetElo >= 2400 ? 440 : cfg.targetElo >= 1200 ? 260 : 120;
+      const raw = big.searchAllRootMoves(depth, budget);
+      if (raw.length === 0) return null;
+      const root = cfg.targetQuality === 'draw' ? raw : filterRepetitionMovesBigBoard(big, raw, seenPositions, botId);
+      const PIECE_SYM: Array<PieceSymbol | null> = [null, 'p', 'n', 'b', 'r', 'q', 'k'];
+      const picked = selectCustomMoveGeneric(root, cfg, BIG_MATE_SCORE, (cand) => {
+        let bonus = 0;
+        const fromSq = bigMoveFrom(cand.move);
+        const toSq = bigMoveTo(cand.move);
+        const movedType = Math.abs(big.board[fromSq]);
+        const capType = Math.abs(big.board[toSq]);
+        const movedSym = PIECE_SYM[movedType];
+        const capSym = PIECE_SYM[capType];
+        const isCap = (bigMoveFlags(cand.move) & BIG_FLAG_CAPTURE) !== 0;
+
+        if (movedSym) {
+          const pw = cfg.pieces[movedSym];
+          bonus += pw.favorite * 48;
+          if (pw.protect > 0 && big.isSquareAttacked(fromSq, -side)) {
+            bonus += pw.protect * 130;
+          }
+          if (pw.protect > 0 && isCap && PIECE_VALUES[movedType] >= PIECE_VALUES[capType]) {
+            bonus -= pw.protect * 80;
+          }
+        }
+        if (capSym && isCap) {
+          bonus += cfg.pieces[capSym].huntEnemy * 135;
+          bonus += cfg.tradePreference * 30;
+        }
+        if (big.makeMove(cand.move)) {
+          if (big.isRoyalInCheck(-side)) bonus += cfg.checkWeight * 95 + Math.max(0, cfg.aggression) * 35;
+          if (movedSym && cfg.pieces[movedSym].protect > 0 && big.isSquareAttacked(toSq, -side)) {
+            const defended = big.isSquareAttacked(toSq, side);
+            bonus -= cfg.pieces[movedSym].protect * (defended ? 75 : 220);
+          }
+          if (movedSym && cfg.pieces[movedSym].sacrifice > 0 && big.isSquareAttacked(toSq, -side) && PIECE_VALUES[movedType] > PIECE_VALUES[capType]) {
+            bonus += cfg.pieces[movedSym].sacrifice * 120;
+          }
+          big.unmakeMove(cand.move);
+        }
+        return bonus;
+      });
+      return { kind: 'normal', uci: picked.uci, evalAfter: scoreToEval(picked.scoreWhite, picked.mate) };
+    }
+  }
+}
+
+function analyzeBigBoardMove(
+  big: BigBoardEngine,
+  fenBefore: string,
+  uci: string,
+  san: string,
+  variant: BigBoardVariant,
+  historyFens?: string[],
+  modifiers: GameModifierId[] = [],
+  subMovesLeft?: number,
+): MoveAnalysisResult {
+  big.loadFen(fenBefore, variant, historyFens, modifiers, subMovesLeft);
+  const moverSide = big.turn;
+  const rows = big.rows;
+  const root = big.searchAllRootMoves(2, 180);
+
+  if (root.length === 0) {
+    return {
+      classification: 'good',
+      evalAfter: { cp: 0, mate: null },
+      comment: `${san} played`,
+      detailedExplanation: `${san} was played on the ${rows * 16}-square board.`,
+    };
+  }
+
+  const bestItem = root[0];
+  const secondItem = root.length > 1 ? root[1] : null;
+  const playedItem = root.find((r) => r.uci === uci) ?? bestItem;
+
+  const evalBefore = scoreToEval(bestItem.scoreWhite, bestItem.mate);
+  const evalAfter = scoreToEval(playedItem.scoreWhite, playedItem.mate);
+  const bestMoveSan = big.moveToSan(bestItem.move);
+
+  const fromSq = bigMoveFrom(playedItem.move);
+  const toSq = bigMoveTo(playedItem.move);
+  const bFlags = bigMoveFlags(playedItem.move);
+  const isBigQCastle = (bFlags & BIG_FLAG_QCASTLE) !== 0;
+  const movedPiece = Math.abs(big.board[fromSq]);
+  const capPiece = isBigQCastle ? 0 : Math.abs(big.board[toSq]);
+  const movedName = PIECE_NAMES_8X8[movedPiece] || 'Piece';
+  const toAlg = isBigQCastle
+    ? bigSqToAlg(((moverSide === 1 ? rows - 1 : 0) << 4) | ((toSq & 15) > (fromSq & 15) ? 10 : 4), rows)
+    : bigSqToAlg(toSq, rows);
+  const fromAlg = bigSqToAlg(fromSq, rows);
+
+  let isSac = false;
+  let gaveCheck = false;
+  let isTerminalWin = false;
+  if (big.makeMove(playedItem.move)) {
+    isTerminalWin =
+      big.isTerminalWin(moverSide) ||
+      (!big.isNoCheckMode() && big.isRoyalInCheck(-moverSide) && big.generateLegalMoves().length === 0);
+    gaveCheck = !big.isNoCheckMode() && big.isRoyalInCheck(-moverSide);
+    const mvVal = big.modQueenIsRoyal && movedPiece === 6 ? 160 : PIECE_VALUES[movedPiece] || 100;
+    const capVal = big.modQueenIsRoyal && capPiece === 6 ? 160 : PIECE_VALUES[capPiece] || 0;
+    if (!isBigQCastle && !(big.modQueenIsRoyal && movedPiece === 5) && mvVal >= 300 && mvVal > capVal && big.isSquareAttacked(toSq, -moverSide)) {
+      isSac = true;
+    }
+    big.unmakeMove(playedItem.move);
+  }
+
+  if (isTerminalWin) {
+    return {
+      classification: 'best',
+      evalBefore,
+      evalAfter,
+      bestMoveSan,
+      comment: `${san} wins the game!`,
+      detailedExplanation: `${movedName} moves from ${fromAlg} to ${toAlg}, ending the ${rows * 16}-square battle decisively!`,
+    };
+  }
+
+  const cpLoss = Math.max(0, bestItem.score - playedItem.score);
+  const wpBest = winProbability(bestItem.score);
+  const wpPlayed = winProbability(playedItem.score);
+  const wpLoss = Math.max(0, wpBest - wpPlayed);
+  const bestWasMate = bestItem.score > BIG_MATE_SCORE - 200;
+  const playedIsMate = playedItem.score > BIG_MATE_SCORE - 200;
+  const gapToSecond = secondItem ? bestItem.score - secondItem.score : 0;
+
+  let classification: MoveClassification;
+  let comment: string;
+  let detailedExplanation: string;
+
+  if (bestWasMate && !playedIsMate) {
+    classification = 'miss';
+    comment = `${san} is a Miss — ${bestMoveSan} forced checkmate.`;
+    detailedExplanation = `${movedName} to ${toAlg} gave up a forced checkmate; ${bestMoveSan} finished the game immediately.`;
+  } else if (bestWasMate && playedIsMate && bestItem.score - playedItem.score >= 2) {
+    const bestPlies = Math.max(1, BIG_MATE_SCORE - bestItem.score);
+    const bestMoves = Math.ceil(bestPlies / 2);
+    classification = bestMoves === 1 ? 'miss' : 'inaccuracy';
+    comment = `${san} delays mate — ${bestMoveSan} forced mate in ${bestMoves}.`;
+    detailedExplanation = `${movedName} to ${toAlg} still wins, but ${bestMoveSan} forced a faster checkmate in ${bestMoves}.`;
+  } else if (isSac && cpLoss <= 30 && playedItem.score >= -60) {
+    classification = 'brilliant';
+    const why = explainBrilliantWhyBigBoard(
+      fenBefore,
+      playedItem.move,
+      moverSide,
+      movedName,
+      toSq,
+      variant,
+      modifiers,
+      subMovesLeft,
+    );
+    comment = `${san} is Brilliant! ${why.shortWhy}`;
+    detailedExplanation = `Brilliant sacrifice! ${why.detailWhy}`;
+  } else if (playedItem.uci === bestItem.uci && gapToSecond >= 150 && (gaveCheck || capPiece > 0)) {
+    classification = 'great';
+    comment = `${san} is Great — the only crisp move!`;
+    detailedExplanation = `${movedName} from ${fromAlg} to ${toAlg} is the standout critical resource on the board (${formatEvalReadable(evalAfter)}).`;
+  } else if (playedItem.uci === bestItem.uci || cpLoss <= 10) {
+    classification = 'best';
+    comment = `${san} is the Best move.`;
+    detailedExplanation = `${movedName} from ${fromAlg} to ${toAlg} is the strongest continuation (${formatEvalReadable(evalAfter)}).`;
+  } else if (wpLoss <= 0.025 || cpLoss <= 32) {
+    classification = 'excellent';
+    comment = `${san} is Excellent.`;
+    detailedExplanation = `${movedName} to ${toAlg} keeps virtually all the advantage (${formatEvalReadable(evalAfter)}).`;
+  } else if (wpLoss <= 0.06 || cpLoss <= 75) {
+    classification = 'good';
+    comment = `${san} is a Good move.`;
+    detailedExplanation = `${movedName} to ${toAlg} is solid; ${bestMoveSan} was slightly sharper (${formatEvalReadable(evalAfter)}).`;
+  } else if (wpLoss <= 0.12 || cpLoss <= 145) {
+    classification = 'inaccuracy';
+    comment = `${san} is an Inaccuracy (${bestMoveSan} was stronger).`;
+    detailedExplanation = `${movedName} from ${fromAlg} to ${toAlg} concedes some initiative. ${bestMoveSan} kept a cleaner edge (${formatEvalReadable(evalAfter)}).`;
+  } else if (wpLoss <= 0.22 || cpLoss <= 290) {
+    classification = 'mistake';
+    comment = `${san} is a Mistake (${bestMoveSan} was much better).`;
+    detailedExplanation = `${movedName} to ${toAlg} weakens the position noticeably (${formatEvalReadable(evalBefore)} → ${formatEvalReadable(evalAfter)}). ${bestMoveSan} was the stronger reply.`;
+  } else {
+    classification = 'blunder';
+    comment = `${san} is a Blunder! ${bestMoveSan} was needed.`;
+    detailedExplanation = `${movedName} from ${fromAlg} to ${toAlg} drops major material or allows a decisive counterattack (${formatEvalReadable(evalBefore)} → ${formatEvalReadable(evalAfter)}). ${bestMoveSan} held the position together.`;
+  }
+
+  return {
+    classification,
+    evalBefore,
+    evalAfter,
+    bestMoveSan,
+    comment,
+    detailedExplanation,
+  };
+}
+
+function formatListNatural(items: string[]): string {
+  if (items.length === 0) return '';
+  if (items.length === 1) return items[0];
+  if (items.length === 2) return `${items[0]} and ${items[1]}`;
+  return `${items.slice(0, -1).join(', ')}, and ${items[items.length - 1]}`;
+}
+
+function forkCountLabel(targets: Array<{ pieceType: number; sq: number }>): string {
+  if (targets.length === 2) {
+    const hasK = targets.some((t) => t.pieceType === 6);
+    const hasQ = targets.some((t) => t.pieceType === 5);
+    return hasK && hasQ ? 'royal ' : '';
+  }
+  if (targets.length === 3) return 'three-way ';
+  if (targets.length === 4) return 'four-way ';
+  return `${targets.length}-way `;
+}
+
+/** Finds valuable enemy pieces directly attacked from `fromSq` on a 16x8 or 16x16 big board */
+function getDirectAttackedEnemiesBigBoard(
+  big: BigBoardEngine,
+  fromSq: number,
+  moverSide: number,
+): Array<{ pieceType: number; sq: number }> {
+  const b = big.board;
+  const rows = big.rows;
+  const maxStep = big.modMaxRange3 ? 3 : 15;
+  const pieceType = Math.abs(b[fromSq]);
+  const targets: Array<{ pieceType: number; sq: number }> = [];
+  if (pieceType === 0) return targets;
+  const r0 = fromSq >> 4;
+  const f0 = fromSq & 15;
+
+  const pushIfEnemy = (r: number, f: number) => {
+    if (r < 0 || r >= rows || f < 0 || f >= 16) return;
+    const sq = (r << 4) | f;
+    const p = b[sq];
+    if (p !== 0 && p * moverSide < 0) {
+      targets.push({ pieceType: Math.abs(p), sq });
+    }
+  };
+
+  if (pieceType === 1) {
+    const dr = moverSide === 1 ? -1 : 1;
+    pushIfEnemy(r0 + dr, f0 - 1);
+    pushIfEnemy(r0 + dr, f0 + 1);
+  } else if (pieceType === 2) {
+    for (const [dr, df] of [[-2, -1], [-2, 1], [-1, -2], [-1, 2], [1, -2], [1, 2], [2, -1], [2, 1]]) {
+      pushIfEnemy(r0 + dr, f0 + df);
+    }
+  } else if (pieceType === 6) {
+    for (let dr = -1; dr <= 1; dr++) {
+      for (let df = -1; df <= 1; df++) {
+        if (dr !== 0 || df !== 0) pushIfEnemy(r0 + dr, f0 + df);
+      }
+    }
+  } else {
+    const dirs =
+      pieceType === 3
+        ? [[-1, -1], [-1, 1], [1, -1], [1, 1]]
+        : pieceType === 4
+          ? [[-1, 0], [1, 0], [0, -1], [0, 1]]
+          : [[-1, -1], [-1, 1], [1, -1], [1, 1], [-1, 0], [1, 0], [0, -1], [0, 1]];
+    for (const [dr, df] of dirs) {
+      let r = r0 + dr;
+      let f = f0 + df;
+      let step = 1;
+      while (r >= 0 && r < rows && f >= 0 && f < 16 && step <= maxStep) {
+        const sq = (r << 4) | f;
+        if (b[sq] !== 0) {
+          pushIfEnemy(r, f);
+          break;
+        }
+        r += dr;
+        f += df;
+        step++;
+      }
+    }
+  }
+  return targets;
+}
+
+function explainBrilliantWhyBigBoard(
+  fenBefore: string,
+  playedMove: number,
+  moverSide: number,
+  sacPieceName: string,
+  sacSq: number,
+  variant: BigBoardVariant,
+  modifiers: GameModifierId[] = [],
+  subMovesLeft?: number,
+): { shortWhy: string; detailWhy: string } {
+  const moverLbl = sideLabel(moverSide);
+  const oppLbl = sideLabel(-moverSide);
+  const probe = new BigBoardEngine();
+  probe.loadFen(fenBefore, variant, undefined, modifiers, subMovesLeft);
+  const rows = probe.rows;
+  const sacAlg = bigSqToAlg(sacSq, rows);
+  if (!probe.makeMove(playedMove)) {
+    return {
+      shortWhy: `${moverLbl} sacrifices the ${sacPieceName} on ${sacAlg} for a decisive attack.`,
+      detailWhy: `${moverLbl} offers the ${sacPieceName} on ${sacAlg} to seize a decisive tactical attack.`,
+    };
+  }
+
+  // Find opponent's capture of the sacrificed piece (preferring lowest-value capturer)
+  const oppLegal = probe.generateLegalMoves();
+  const acceptMoves = oppLegal.filter((m) => bigMoveTo(m) === sacSq);
+  if (acceptMoves.length === 0) {
+    const inCheck = !probe.isNoCheckMode() && probe.isRoyalInCheck(-moverSide);
+    return inCheck
+      ? {
+          shortWhy: `${oppLbl} cannot even take the ${sacPieceName} because ${oppLbl}'s King is in check.`,
+          detailWhy: `${moverLbl} leaves the ${sacPieceName} en prise on ${sacAlg}, and ${oppLbl} cannot legally capture it because ${oppLbl}'s King is in check.`,
+        }
+      : {
+          shortWhy: `${oppLbl} cannot legally capture the ${sacPieceName} on ${sacAlg} without exposing the King.`,
+          detailWhy: `${moverLbl} places the ${sacPieceName} on ${sacAlg}, where ${oppLbl} cannot legally take it because the would-be capturer is pinned to the King.`,
+        };
+  }
+
+  acceptMoves.sort(
+    (a, b) =>
+      (PIECE_VALUES[Math.abs(probe.board[bigMoveFrom(a)])] ?? 999) -
+      (PIECE_VALUES[Math.abs(probe.board[bigMoveFrom(b)])] ?? 999),
+  );
+  const acceptMove = acceptMoves[0];
+  const acceptSan = probe.moveToSan(acceptMove);
+  probe.makeMove(acceptMove);
+
+  const refBest = probe.searchBestMove(2, 110);
+  if (!refBest) {
+    return {
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} breaks through decisively.`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacAlg} (${acceptSan}), ${moverLbl}'s attack breaks straight through.`,
+    };
+  }
+
+  const pMove = refBest.move;
+  const pSan = probe.moveToSan(pMove);
+  const pFrom = bigMoveFrom(pMove);
+  const pTo = bigMoveTo(pMove);
+  const pType = Math.abs(probe.board[pFrom]);
+  const pName = PIECE_NAMES_8X8[pType] || 'Piece';
+  const pCapType = (bigMoveFlags(pMove) & BIG_FLAG_CAPTURE) !== 0 ? Math.abs(probe.board[pTo]) : 0;
+  const pPromo = (pMove >>> 16) & 7;
+  const refEval = scoreToEval(refBest.scoreWhite, refBest.mate);
+
+  probe.makeMove(pMove);
+  const isImmediateMate =
+    probe.isTerminalWin(moverSide) ||
+    (!probe.isNoCheckMode() && probe.isRoyalInCheck(-moverSide) && probe.generateLegalMoves().length === 0);
+
+  if (isImmediateMate) {
+    return {
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} delivers checkmate with ${pSan}!`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacAlg} (${acceptSan}), ${moverLbl} delivers immediate checkmate with ${pSan}!`,
+    };
+  }
+  if (refBest.score > BIG_MATE_SCORE - 200) {
+    const mNum = refBest.mate ? Math.abs(refBest.mate) : 2;
+    return {
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} forces checkmate in ${mNum} with ${pSan}!`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacAlg} (${acceptSan}), ${moverLbl} forces checkmate in ${mNum} starting with ${pSan}!`,
+    };
+  }
+
+  const attacked = getDirectAttackedEnemiesBigBoard(probe, pTo, moverSide).filter(
+    (t) =>
+      t.pieceType === 6 ||
+      PIECE_VALUES[t.pieceType] >= 500 ||
+      PIECE_VALUES[t.pieceType] > PIECE_VALUES[pType] ||
+      (PIECE_VALUES[t.pieceType] >= 320 && !probe.isSquareAttacked(t.sq, -moverSide)),
+  );
+  if (attacked.length >= 2) {
+    const adj = forkCountLabel(attacked);
+    const targetNames = attacked
+      .slice(0, 4)
+      .map((t) => `${PIECE_NAMES_8X8[t.pieceType]} on ${bigSqToAlg(t.sq, rows)}`);
+    return {
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} has a ${adj}${pName} fork (${pSan})!`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacAlg} (${acceptSan}), ${moverLbl} has a ${adj}${pName} fork with ${pSan}, attacking ${oppLbl}'s ${formatListNatural(targetNames)}!`,
+    };
+  }
+  if (pPromo > 0) {
+    const promoName = PIECE_NAMES_8X8[pPromo] || 'Queen';
+    return {
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} promotes to a ${promoName} with ${pSan}!`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacAlg} (${acceptSan}), ${moverLbl} promotes a pawn into a ${promoName} with ${pSan}!`,
+    };
+  }
+  if (pCapType >= 4) {
+    const capName = PIECE_NAMES_8X8[pCapType];
+    return {
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} wins ${oppLbl}'s ${capName} with ${pSan}!`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacAlg} (${acceptSan}), ${moverLbl} wins ${oppLbl}'s ${capName} on ${bigSqToAlg(pTo, rows)} with ${pSan}!`,
+    };
+  }
+  const givesCheck = !probe.isNoCheckMode() && probe.isRoyalInCheck(-moverSide);
+  return {
+    shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} strikes with ${pSan}${givesCheck ? ' with check' : ''} (${formatEvalReadable(refEval)}).`,
+    detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacAlg} (${acceptSan}), ${moverLbl} punishes it with ${pSan}${givesCheck ? ', checking the King' : ''} to seize a winning position (${formatEvalReadable(refEval)}).`,
+  };
+}
+
+// ============================================================================
+// CUSTOM PROMPT AI ENGINE (100% CLIENT-SIDE, ZERO API KEY)
+// ============================================================================
+
+const PIECE_IDX_TO_SYM: Array<PieceSymbol | null> = [null, 'p', 'n', 'b', 'r', 'q', 'k'];
+
+function selectCustomMoveGeneric<T extends { score: number; scoreWhite: number; mate: number | null; uci: string }>(
+  root: T[],
+  cfg: CustomBotConfig,
+  mateScore: number,
+  styleScorer: (cand: T) => number,
+  isBookUci?: (uci: string) => boolean,
+): T {
+  if (root.length === 1) return root[0];
+  const best = root[0];
+  const bestCp = best.score;
+  const bestWp = winProbability(bestCp);
+
+  // 1. Target exact move-rating bands (Inaccuracy, Mistake, Blunder, Excellent, Good, Draw, Worst)
+  if (cfg.targetQuality === 'worst') {
+    let worst = root[root.length - 1];
+    let lowest = Infinity;
+    for (const c of root) {
+      const s = scaleScoreForNoise(c.score, mateScore) - styleScorer(c) * 0.25;
+      if (s < lowest) {
+        lowest = s;
+        worst = c;
+      }
+    }
+    return worst;
+  }
+
+  if (cfg.targetQuality === 'draw') {
+    let chosen = best;
+    let bestDist = Infinity;
+    for (const c of root) {
+      let dist = Math.abs(c.scoreWhite);
+      if (Math.abs(c.scoreWhite) > mateScore - 200) dist += 100_000;
+      dist -= styleScorer(c) * 0.2;
+      if (dist < bestDist) {
+        bestDist = dist;
+        chosen = c;
+      }
+    }
+    return chosen;
+  }
+
+  if (
+    cfg.targetQuality === 'inaccuracy' ||
+    cfg.targetQuality === 'mistake' ||
+    cfg.targetQuality === 'blunder' ||
+    cfg.targetQuality === 'excellent' ||
+    cfg.targetQuality === 'good'
+  ) {
+    const scored = root.map((c) => {
+      const cpLoss = Math.max(0, bestCp - c.score);
+      const wpLoss = Math.max(0, bestWp - winProbability(c.score));
+      const isMateBlunder = c.score < -mateScore + 200 && bestCp > -mateScore + 200;
+      const isMissedMate = bestCp > mateScore - 200 && c.score < mateScore - 200 && c.score > -100;
+      const isMissedWin = bestCp >= 280 && c.score < 110 && c.score >= -80;
+      const bookPenalty = isBookUci && isBookUci(c.uci) ? 1 : 0;
+
+      let exactMatch = false;
+      let fitPenalty = 0;
+
+      if (cfg.targetQuality === 'inaccuracy') {
+        // Exact classifier inaccuracy band: not good (wpLoss > 0.06 && cpLoss > 58), wpLoss <= 0.12, not miss/mate-blunder
+        exactMatch =
+          !isMateBlunder &&
+          !isMissedMate &&
+          !isMissedWin &&
+          bookPenalty === 0 &&
+          wpLoss > 0.062 &&
+          cpLoss > 60 &&
+          wpLoss <= 0.118;
+        fitPenalty =
+          Math.abs(wpLoss - 0.088) * 1400 +
+          Math.abs(Math.min(cpLoss, 260) - 92) * 1.4 +
+          (isMateBlunder ? 4000 : 0) +
+          (isMissedMate ? 1200 : 0) +
+          (isMissedWin ? 500 : 0) +
+          (cpLoss <= 58 ? 220 : 0) +
+          (wpLoss > 0.12 ? 320 : 0) +
+          bookPenalty * 450;
+      } else if (cfg.targetQuality === 'mistake') {
+        exactMatch = !isMateBlunder && bookPenalty === 0 && wpLoss > 0.122 && wpLoss <= 0.218;
+        fitPenalty =
+          Math.abs(wpLoss - 0.168) * 1400 +
+          (isMateBlunder ? 3500 : 0) +
+          (wpLoss <= 0.12 ? 260 : 0) +
+          (wpLoss > 0.22 ? 280 : 0) +
+          bookPenalty * 450;
+      } else if (cfg.targetQuality === 'blunder') {
+        exactMatch = bookPenalty === 0 && (wpLoss > 0.225 || cpLoss >= 280);
+        fitPenalty =
+          (wpLoss <= 0.22 ? (0.25 - wpLoss) * 1800 : Math.abs(wpLoss - 0.36) * 400) +
+          (isMateBlunder && root.length > 2 ? 400 : 0) +
+          bookPenalty * 450;
+      } else if (cfg.targetQuality === 'excellent') {
+        exactMatch = !isMateBlunder && bookPenalty === 0 && cpLoss > 8 && cpLoss <= 24 && wpLoss <= 0.024;
+        fitPenalty = Math.abs(cpLoss - 16) * 5 + (isMateBlunder ? 4000 : 0) + bookPenalty * 300;
+      } else {
+        // 'good'
+        exactMatch = !isMateBlunder && bookPenalty === 0 && cpLoss > 25 && cpLoss <= 56 && wpLoss <= 0.058;
+        fitPenalty = Math.abs(cpLoss - 40) * 4 + (isMateBlunder ? 4000 : 0) + bookPenalty * 300;
+      }
+
+      const styleTieBreak = styleScorer(c) * 0.18;
+      return {
+        cand: c,
+        exactMatch,
+        rank: (exactMatch ? 1000 : 0) - fitPenalty + styleTieBreak + (Math.random() * 14 - 7),
+      };
+    });
+
+    scored.sort((a, b) => b.rank - a.rank);
+    return scored[0].cand;
+  }
+
+  // 2. Elo-calibrated + Personality-guided move selection
+  // Strong bots (1600+ Elo) ALWAYS take the fastest forced checkmate
+  if (bestCp > mateScore - 200 && cfg.targetElo >= 1600) {
+    const fastest = root.filter((r) => r.score >= bestCp);
+    let pick = fastest[0];
+    let bestStyle = -Infinity;
+    for (const c of fastest) {
+      const s = styleScorer(c);
+      if (s > bestStyle) {
+        bestStyle = s;
+        pick = c;
+      }
+    }
+    return pick;
+  }
+
+  // Map targetElo (100..3600) to search noise sigma and style influence budget
+  const elo = Math.max(100, Math.min(3600, cfg.targetElo));
+  let sigmaCp = 0;
+  let styleScale = 0.25;
+  let maxStyleCpDrop = 65;
+
+  if (elo >= 3200) {
+    sigmaCp = 0;
+    styleScale = 0.22;
+    maxStyleCpDrop = 50;
+  } else if (elo >= 2800) {
+    sigmaCp = 4;
+    styleScale = 0.30;
+    maxStyleCpDrop = 85;
+  } else if (elo >= 2400) {
+    sigmaCp = 12;
+    styleScale = 0.38;
+    maxStyleCpDrop = 115;
+  } else if (elo >= 2000) {
+    sigmaCp = 28;
+    styleScale = 0.48;
+    maxStyleCpDrop = 155;
+  } else if (elo >= 1500) {
+    sigmaCp = 65;
+    styleScale = 0.62;
+    maxStyleCpDrop = 220;
+  } else if (elo >= 1000) {
+    sigmaCp = 145;
+    styleScale = 0.78;
+    maxStyleCpDrop = 320;
+  } else if (elo >= 500) {
+    sigmaCp = 280;
+    styleScale = 0.9;
+    maxStyleCpDrop = 500;
+  } else {
+    sigmaCp = 460;
+    styleScale = 1.0;
+    maxStyleCpDrop = 900;
+  }
+
+  // If user asked for "protect at all cost" or "obsessed", allow slightly more leeway to honor the directive
+  const maxProtect = Math.max(
+    cfg.pieces.p.protect,
+    cfg.pieces.n.protect,
+    cfg.pieces.b.protect,
+    cfg.pieces.r.protect,
+    cfg.pieces.q.protect,
+  );
+  if (maxProtect >= 2.2) {
+    maxStyleCpDrop += 45;
+  }
+
+  let bestCand = best;
+  let bestCombined = -Infinity;
+
+  for (const cand of root) {
+    const baseEval = scaleScoreForNoise(cand.score, mateScore);
+    const cpDrop = Math.max(0, bestCp - cand.score);
+
+    // High-Elo guard: don't let style bonuses cause a 2400+ Elo bot to hang a full piece or walk into mate
+    if (elo >= 2000 && cand.score < -mateScore + 200 && bestCp > -mateScore + 200) {
+      continue;
+    }
+
+    const rawStyle = styleScorer(cand);
+    const scaledStyle =
+      cpDrop <= maxStyleCpDrop
+        ? rawStyle * styleScale
+        : Math.min(0, rawStyle * styleScale * 0.35);
+
+    const noise = sigmaCp > 0 ? gaussianRandom() * sigmaCp : 0;
+    const total = baseEval + scaledStyle + noise;
+
+    if (total > bestCombined) {
+      bestCombined = total;
+      bestCand = cand;
+    }
+  }
+
+  return bestCand;
+}
+
+/** Counts direct forks & 1-move-ahead fork setups created by a piece resting on `sq` on an 8x8 board */
+function evaluateForkThreat8x8(
+  engine: FastChessEngine,
+  sq: number,
+  moverSide: number,
+): { directTargets: number; directValue: number; setupTargets: number; isKnight: boolean } {
+  const b = engine.board;
+  const pieceType = Math.abs(b[sq]);
+  const moverVal = PIECE_VALUES[pieceType] ?? 100;
+  const isKnight = pieceType === 2;
+
+  const isValuableTarget = (tType: number, tSq: number): boolean => {
+    if (tType === 6) return true;
+    const tVal = PIECE_VALUES[tType] ?? 0;
+    if (tVal >= 500) return true;
+    if (tVal > moverVal) return true;
+    if (tVal >= 320 && !engine.isSquareAttacked(tSq, -moverSide)) return true;
+    return false;
+  };
+
+  // 1. Direct fork right now from `sq`
+  const directList = getDirectAttackedEnemies8x8(engine, sq, moverSide);
+  let directTargets = 0;
+  let directValue = 0;
+  for (const t of directList) {
+    if (isValuableTarget(t.pieceType, t.sq)) {
+      directTargets++;
+      directValue += t.pieceType === 6 ? 1000 : PIECE_VALUES[t.pieceType];
+    }
+  }
+
+  // 2. 1-move-ahead fork setup (especially deadly for Knights!)
+  let setupTargets = 0;
+  if (isKnight) {
+    const kDirs = [-33, -31, -18, -14, 14, 18, 31, 33];
+    const oppPawn = moverSide === 1 ? -1 : 1;
+    const oppPawnAttOff = moverSide === 1 ? -16 : 16; // enemy pawn sitting at sq2 + oppPawnAttOff +/- 1 attacks sq2
+    for (const d of kDirs) {
+      const sq2 = sq + d;
+      if ((sq2 & 0x88) !== 0) continue;
+      // Can't land on own piece
+      if (b[sq2] !== 0 && b[sq2] * moverSide > 0) continue;
+      // Skip if trivially controlled by an enemy pawn
+      const pL = sq2 + oppPawnAttOff - 1;
+      const pR = sq2 + oppPawnAttOff + 1;
+      if (((pL & 0x88) === 0 && b[pL] === oppPawn) || ((pR & 0x88) === 0 && b[pR] === oppPawn)) {
+        continue;
+      }
+      // Count valuable enemy pieces forked from sq2
+      let forkedFromSq2 = 0;
+      for (const d2 of kDirs) {
+        const tSq = sq2 + d2;
+        if ((tSq & 0x88) !== 0 || tSq === sq) continue;
+        const tp = b[tSq];
+        if (tp !== 0 && tp * moverSide < 0) {
+          const tType = Math.abs(tp);
+          if (tType === 6 || tType === 5 || tType === 4 || (tType >= 2 && !engine.isSquareAttacked(tSq, -moverSide))) {
+            forkedFromSq2++;
+          }
+        }
+      }
+      if (forkedFromSq2 >= 2) {
+        setupTargets = Math.max(setupTargets, forkedFromSq2);
+      }
+    }
+  }
+
+  return { directTargets, directValue, setupTargets, isKnight };
+}
+
+function chooseCustomBotMove8x8(
+  engine: FastChessEngine,
+  fen: string,
+  v8: Standard8x8Variant,
+  cfg: CustomBotConfig,
+  seenPositions: Map<string, number>,
+  historyFens?: string[],
+  modifiers: GameModifierId[] = [],
+  extraDepth: number = 0,
+): BotMoveResponse | null {
+  const side = engine.turn;
+  const isDouble = modifiers.includes('double-move');
+
+  // Optional illegal move chaos ONLY when explicitly requested in the prompt
+  if (cfg.cheatChance > 0 && !isDouble && Math.random() < cfg.cheatChance) {
+    const cheat = generateCheatMove(fen, seenPositions, v8, modifiers);
+    if (cheat) {
+      engine.loadFen(cheat.fenAfter, historyFens, v8, modifiers);
+      const evalTop = engine.searchBestMove(3, 140);
+      cheat.evalAfter = evalTop
+        ? scoreToEval(evalTop.scoreWhite, evalTop.mate)
+        : { cp: engine.evaluate() * engine.turn, mate: null };
+      return cheat;
+    }
+  }
+
+  // Search depth calibrated to target quality or target Elo
+  let depth = 3 + extraDepth;
+  let budgetMs = 260;
+  if (
+    cfg.targetQuality === 'inaccuracy' ||
+    cfg.targetQuality === 'mistake' ||
+    cfg.targetQuality === 'blunder' ||
+    cfg.targetQuality === 'excellent' ||
+    cfg.targetQuality === 'good'
+  ) {
+    // Match analyzeAndClassifyMove's exact search depth/budget so move ratings align!
+    depth = 4;
+    budgetMs = 240;
+  } else if (cfg.targetQuality === 'brilliant' || cfg.targetQuality === 'best' || cfg.targetElo >= 2800) {
+    depth = 4 + extraDepth;
+    budgetMs = 420;
+  } else if (cfg.targetElo >= 2200) {
+    depth = 4 + extraDepth;
+    budgetMs = 340;
+  } else if (cfg.targetElo >= 1400) {
+    depth = 3 + extraDepth;
+    budgetMs = 210;
+  } else if (cfg.targetElo >= 800) {
+    depth = 2;
+    budgetMs = 135;
+  } else {
+    depth = 1;
+    budgetMs = 80;
+  }
+
+  const rawRoot = engine.searchAllRootMoves(depth, budgetMs);
+  if (rawRoot.length === 0) return null;
+  const root =
+    cfg.targetQuality === 'draw' ? rawRoot : filterRepetitionMoves8x8(engine, rawRoot, seenPositions, 'custom-ai');
+
+  // Snapshot threatened friendly protected pieces BEFORE the move
+  const protectedThreatBefore = new Map<number, { pieceType: number; weight: number }>();
+  const hasAnyProtection = (['p', 'n', 'b', 'r', 'q'] as PieceSymbol[]).some((s) => cfg.pieces[s].protect > 0);
+  if (hasAnyProtection) {
+    for (let r = 0; r < 8; r++) {
+      for (let f = 0; f < 8; f++) {
+        const sq = (r << 4) | f;
+        const p = engine.board[sq];
+        if (p === 0 || p * side <= 0) continue;
+        const pType = Math.abs(p);
+        const sym = PIECE_IDX_TO_SYM[pType];
+        if (!sym || cfg.pieces[sym].protect <= 0) continue;
+        const att = findLowestAttacker8x8(engine, sq, -side);
+        if (!att) continue;
+        const defended = engine.isSquareAttacked(sq, side);
+        const attVal = PIECE_VALUES[att.pieceType];
+        const myVal = PIECE_VALUES[pType];
+        if (!defended || attVal < myVal || (cfg.pieces[sym].protect >= 2.0 && attVal <= myVal)) {
+          protectedThreatBefore.set(sq, { pieceType: pType, weight: cfg.pieces[sym].protect });
+        }
+      }
+    }
+  }
+
+  const enemyKingSq = side === 1 ? engine.bkSq : engine.wkSq;
+  const ekR = enemyKingSq >= 0 ? enemyKingSq >> 4 : 3;
+  const ekF = enemyKingSq >= 0 ? enemyKingSq & 7 : 4;
+  const ownBackRank = side === 1 ? 7 : 0;
+
+  const isBookUci =
+    v8 === 'standard' && modifiers.length === 0
+      ? (uci: string) => isBookMove(fen, uci).isBook
+      : undefined;
+
+  const scoreCandidateStyle = (cand: RootMoveEval): number => {
+    let bonus = 0;
+    const fromSq = moveFrom(cand.move);
+    const toSq = moveTo(cand.move);
+    const flags = moveFlags(cand.move);
+    const promo = movePromo(cand.move);
+    const isCastle = (flags & (FLAG_CASTLE | FLAG_QCASTLE | FLAG_ADJ_CASTLE)) !== 0;
+    const isCap = (flags & (FLAG_CAPTURE | FLAG_EP)) !== 0;
+
+    const rawPiece = engine.board[fromSq];
+    const movedType = Math.abs(rawPiece);
+    const movedSym = PIECE_IDX_TO_SYM[movedType];
+    const capType = (flags & FLAG_EP) !== 0 ? 1 : isCap ? Math.abs(engine.board[toSq]) : 0;
+    const capSym = PIECE_IDX_TO_SYM[capType];
+    const isRQCustom = engine.hasMod('queen-is-royal');
+    const movedVal = (isRQCustom && movedType === 6 ? 160 : PIECE_VALUES[movedType]) || 100;
+    const capVal = (isRQCustom && capType === 6 ? 160 : PIECE_VALUES[capType]) || 0;
+
+    // 1. Favorite piece preference & development
+    if (movedSym) {
+      const pw = cfg.pieces[movedSym];
+      if (pw.favorite !== 0) {
+        bonus += pw.favorite * 36;
+        const fromR = fromSq >> 4;
+        const toR = toSq >> 4;
+        const toF = toSq & 7;
+        // Developing favored minor/major piece off back rank
+        if (movedType >= 2 && movedType <= 5 && fromR === ownBackRank && toR !== ownBackRank) {
+          bonus += pw.favorite * 42;
+        }
+        // Advancing favored piece toward active central ranks
+        const forwardProgress = side === 1 ? fromR - toR : toR - fromR;
+        if (forwardProgress > 0) {
+          bonus += pw.favorite * Math.min(28, forwardProgress * 12);
+        }
+        // Knight/minor outpost in center (files c-f, ranks 4-6 for White / 3-5 for Black)
+        if (movedType === 2 && toF >= 2 && toF <= 5 && toR >= 2 && toR <= 5) {
+          bonus += pw.favorite * 34;
+        }
+      }
+    }
+
+    // 2. Enemy piece hunting
+    if (capSym && isCap && cfg.pieces[capSym].huntEnemy > 0) {
+      bonus += cfg.pieces[capSym].huntEnemy * 165;
+    }
+
+    // 3. Castling preference / Bongcloud king walk
+    if (isCastle) {
+      bonus += cfg.castlingPreference * 130;
+    } else if (movedType === 6 && cfg.castlingPreference <= -1.2) {
+      const forward = side === 1 ? (fromSq >> 4) - (toSq >> 4) : (toSq >> 4) - (fromSq >> 4);
+      if (forward > 0) bonus += 125;
+    }
+
+    // 4. Trade preference
+    if (isCap && cfg.tradePreference !== 0) {
+      bonus += cfg.tradePreference * 42;
+    }
+
+    // 5. Center control vs rim/flank
+    if (cfg.centerControl !== 0) {
+      const toR = toSq >> 4;
+      const toF = toSq & 7;
+      const distFromCenter = Math.abs(toR - 3.5) + Math.abs(toF - 3.5);
+      if (cfg.centerControl > 0) {
+        bonus += cfg.centerControl * Math.max(0, 4 - distFromCenter) * 14;
+      } else {
+        bonus += Math.abs(cfg.centerControl) * distFromCenter * 14;
+      }
+    }
+
+    // 6. Pawn promotion & underpromotion
+    if (promo > 0 && cfg.promotionGreed > 0) {
+      bonus += cfg.promotionGreed * 90;
+      if (cfg.preferUnderpromoKnight && promo === 2) {
+        bonus += 240;
+      }
+    } else if (movedType === 1 && cfg.promotionGreed > 0) {
+      const advance = side === 1 ? 7 - (toSq >> 4) : toSq >> 4;
+      bonus += cfg.promotionGreed * advance * 8;
+    }
+
+    // 7. Post-move board evaluation: forks, checks, sacrifices, protected-piece safety!
+    if (engine.makeMove(cand.move)) {
+      const destSq = isCastle ? (side === 1 ? engine.wkSq : engine.bkSq) : toSq;
+
+      // 7a. Checks & king proximity
+      const givesCheck = engine.isRoyalInCheck(-side);
+      if (givesCheck) {
+        bonus += cfg.checkWeight * 125 + Math.max(0, cfg.aggression) * 45;
+      }
+
+      if (cfg.aggression !== 0 && !isCastle) {
+        const distBefore = Math.abs((fromSq >> 4) - ekR) + Math.abs((fromSq & 7) - ekF);
+        const distAfter = Math.abs((destSq >> 4) - ekR) + Math.abs((destSq & 7) - ekF);
+        if (cfg.aggression > 0 && distAfter < distBefore) {
+          bonus += cfg.aggression * (distBefore - distAfter) * 18;
+        } else if (cfg.aggression < 0 && distAfter > distBefore) {
+          bonus += Math.abs(cfg.aggression) * 14;
+        }
+      }
+
+      // 7b. Knight / piece pawn-supported outpost bonus
+      if (movedType === 2 && cfg.pieces.n.favorite > 0) {
+        const pawnSupportOff = side === 1 ? 16 : -16;
+        const myPawn = side === 1 ? 1 : -1;
+        const sL = destSq + pawnSupportOff - 1;
+        const sR = destSq + pawnSupportOff + 1;
+        const supportedByPawn =
+          ((sL & 0x88) === 0 && engine.board[sL] === myPawn) ||
+          ((sR & 0x88) === 0 && engine.board[sR] === myPawn);
+        if (supportedByPawn) {
+          bonus += cfg.pieces.n.favorite * 52;
+        }
+      }
+
+      // 7c. Direct Forks & 2-Ply Fork Setups (especially devious Knight forks!)
+      if (cfg.forkWeight > 0 || (movedSym && cfg.pieces[movedSym].favorite >= 1.5)) {
+        const effectiveForkW = Math.max(cfg.forkWeight, movedSym ? cfg.pieces[movedSym].favorite * 0.6 : 0);
+        const forkInfo = evaluateForkThreat8x8(engine, destSq, side);
+        const att = findLowestAttacker8x8(engine, destSq, -side);
+        const defended = engine.isSquareAttacked(destSq, side);
+        const safeLanding = !att || (defended && PIECE_VALUES[att.pieceType] >= movedVal);
+
+        if (forkInfo.directTargets >= 2) {
+          const knightMult = forkInfo.isKnight ? 1.45 : 1.0;
+          const safetyMult = safeLanding ? 1.0 : 0.45;
+          bonus += effectiveForkW * (150 + Math.min(180, forkInfo.directValue * 0.12)) * knightMult * safetyMult;
+        } else if (forkInfo.setupTargets >= 2 && safeLanding) {
+          bonus += effectiveForkW * (forkInfo.isKnight ? 115 : 70);
+        }
+      }
+
+      // 7d. Direct threats on hunted enemy pieces
+      const attackedEnemies = getDirectAttackedEnemies8x8(engine, destSq, side);
+      for (const t of attackedEnemies) {
+        const tSym = PIECE_IDX_TO_SYM[t.pieceType];
+        if (tSym && cfg.pieces[tSym].huntEnemy > 0) {
+          bonus += cfg.pieces[tSym].huntEnemy * 68;
+        }
+      }
+
+      // 7e. Sacrifices & Brilliant style
+      const landingAtt = findLowestAttacker8x8(engine, destSq, -side);
+      const isRiskyLanding = landingAtt !== null && movedVal > capVal && movedVal >= 300;
+      if (isRiskyLanding) {
+        const sacW =
+          (movedSym ? cfg.pieces[movedSym].sacrifice : 0) +
+          (cfg.targetQuality === 'brilliant' ? 2.0 : 0);
+        if (sacW > 0 && cand.score >= root[0].score - 65 && cand.score >= -80) {
+          bonus += sacW * (145 + (givesCheck ? 55 : 0));
+        }
+      }
+
+      // 7f. Protected-Piece Rescue & Safety Enforcement ("protect their knights at all cost")
+      if (hasAnyProtection) {
+        // Did we rescue a previously threatened protected piece?
+        const wasThreatened = protectedThreatBefore.get(fromSq);
+        if (wasThreatened) {
+          const newAtt = findLowestAttacker8x8(engine, destSq, -side);
+          const newDef = engine.isSquareAttacked(destSq, side);
+          const safeNow =
+            !newAtt ||
+            (wasThreatened.weight < 2.0 && newDef && PIECE_VALUES[newAtt.pieceType] >= movedVal) ||
+            (newDef && PIECE_VALUES[newAtt.pieceType] > movedVal);
+          if (safeNow) {
+            bonus += wasThreatened.weight * 210;
+          }
+        }
+
+        // Check EVERY friendly protected piece after our move
+        for (let r = 0; r < 8; r++) {
+          for (let f = 0; f < 8; f++) {
+            const sq = (r << 4) | f;
+            const p = engine.board[sq];
+            if (p === 0 || p * side <= 0) continue;
+            const pType = Math.abs(p);
+            const sym = PIECE_IDX_TO_SYM[pType];
+            if (!sym || cfg.pieces[sym].protect <= 0) continue;
+            const pw = cfg.pieces[sym].protect;
+            const att = findLowestAttacker8x8(engine, sq, -side);
+            if (!att) {
+              // If this OTHER protected piece was threatened before and is now safe, reward the defense/block!
+              if (sq !== destSq && protectedThreatBefore.has(sq)) {
+                bonus += pw * 150;
+              }
+              continue;
+            }
+            const defended = engine.isSquareAttacked(sq, side);
+            const attVal = PIECE_VALUES[att.pieceType];
+            const myVal = PIECE_VALUES[pType];
+            if (!defended) {
+              bonus -= pw * 310;
+            } else if (attVal < myVal) {
+              bonus -= pw * 240;
+            } else if (pw >= 2.0 && attVal <= myVal) {
+              // "At all cost": even an equal trade (e.g., bishop/knight taking our knight) is penalized!
+              bonus -= pw * 135;
+            }
+          }
+        }
+      }
+
+      engine.popRepetition();
+      engine.unmakeMove(cand.move);
+    }
+
+    return bonus;
+  };
+
+  const chosen = selectCustomMoveGeneric(root, cfg, MATE_SCORE, scoreCandidateStyle, isBookUci);
+  return { kind: 'normal', uci: chosen.uci, evalAfter: scoreToEval(chosen.scoreWhite, chosen.mate) };
+}
+
+// ============================================================================
+// MAIN BOT MOVE DISPATCHER (ALL BOTS × ALL 7 VARIANTS × ALL 12 MODIFIERS)
 // ============================================================================
 
 export function chooseBotMove(
@@ -1006,10 +2372,16 @@ export function chooseBotMove(
   thEngine?: TinyhouseEngine,
   modifiers: GameModifierId[] = [],
   subMovesLeft?: number,
+  bigEngine?: BigBoardEngine,
+  customConfig?: CustomBotConfig,
 ): BotMoveResponse | null {
   if (variant === 'tinyhouse') {
     const th = thEngine ?? new TinyhouseEngine();
-    return chooseTinyhouseBotMove(th, fen, botId, historyFens, modifiers, subMovesLeft);
+    return chooseTinyhouseBotMove(th, fen, botId, historyFens, modifiers, subMovesLeft, customConfig);
+  }
+  if (isBigBoardVariant(variant)) {
+    const big = bigEngine ?? new BigBoardEngine();
+    return chooseBigBoardBotMove(big, fen, variant, botId, historyFens, modifiers, subMovesLeft, customConfig);
   }
 
   const v8 = variant as Standard8x8Variant;
@@ -1025,7 +2397,7 @@ export function chooseBotMove(
   // Only use the Standard Chess opening book when NO modifiers are active!
   const bookOptions = variant === 'standard' && modifiers.length === 0 ? getBookOptions(fen) : [];
 
-  if (bookOptions.length > 0 && botId !== 'cheat-gpt') {
+  if (bookOptions.length > 0 && botId !== 'cheat-gpt' && botId !== 'custom-ai') {
     if (botId === 'stockfish') {
       const sorted = [...bookOptions].sort((a, b) => b.weight - a.weight);
       const pick = sorted[0];
@@ -1154,7 +2526,7 @@ export function chooseBotMove(
 
       const candidates = root.filter((r) => {
         if (bestScore > MATE_SCORE - 200) {
-          return r.score > MATE_SCORE - 200;
+          return r.score >= bestScore;
         }
         return bestScore - r.score <= 48;
       });
@@ -1187,7 +2559,7 @@ export function chooseBotMove(
 
       const candidates = root.filter((r) => {
         if (bestScore > MATE_SCORE - 200) {
-          return r.score > MATE_SCORE - 200;
+          return r.score >= bestScore;
         }
         return bestScore - r.score <= 42;
       });
@@ -1267,15 +2639,16 @@ export function chooseBotMove(
 
           const toSq = moveTo(cand.move);
           const movedPiece = Math.abs(engine.board[toSq]);
-          if (movedPiece === 6 || (isRoyalQueen && movedPiece === 5)) {
+          if (isRoyalQueen ? movedPiece === 5 : movedPiece === 6) {
             const kr = toSq >> 4;
             const kf = toSq & 7;
             const centerDist = Math.abs(kr - 3.5) + Math.abs(kf - 3.5);
             goalScore += (7 - centerDist) * 28;
           }
 
-          if (movedPiece >= 1 && (isExtinction ? movedPiece <= 6 : movedPiece <= 5) && engine.isSquareAttacked(toSq, -side)) {
-            goalScore += (movedPiece === 6 ? 450 : PIECE_VALUES[movedPiece]) * (isExtinction ? 0.9 : 0.45);
+          if (movedPiece >= 1 && (isExtinction || isRoyalQueen ? movedPiece <= 6 : movedPiece <= 5) && engine.isSquareAttacked(toSq, -side)) {
+            const hangVal = movedPiece === 6 ? (isRoyalQueen ? 160 : 450) : PIECE_VALUES[movedPiece];
+            goalScore += hangVal * (isExtinction ? 0.9 : 0.45);
           }
 
           if (v8 === 'echo' && (moveFlags(cand.move) & FLAG_CAPTURE) !== 0 && fromPiece > capPiece && fromPiece !== 6) {
@@ -1351,6 +2724,17 @@ export function chooseBotMove(
       const root = filterRepetitionMoves8x8(engine, rawRoot, seenPositions, botId);
       const chosen = pickWithNoise(root, 225);
       return { kind: 'normal', uci: chosen.uci, evalAfter: scoreToEval(chosen.scoreWhite, chosen.mate) };
+    }
+
+    case 'custom-ai': {
+      const cfg = customConfig ?? compileCustomBotPrompt(DEFAULT_CUSTOM_BOT_PROMPT);
+      // Only use opening book if the custom prompt has no special move-1 style or quality target
+      if (bookOptions.length > 0 && !cfg.skipBook && cfg.targetElo >= 1600 && Math.random() < 0.7) {
+        const sorted = [...bookOptions].sort((a, b) => b.weight - a.weight);
+        const pick = sorted[0];
+        return { kind: 'normal', uci: pick.uci, evalAfter: { cp: side === 1 ? 15 : 10, mate: null } };
+      }
+      return chooseCustomBotMove8x8(engine, fen, v8, cfg, seenPositions, historyFens, modifiers, extraDepth);
     }
   }
 }
@@ -1440,13 +2824,14 @@ function describe8x8MoveOnBoard(
   const flags = moveFlags(matched);
   const promo = movePromo(matched);
   const isAdjCastle = (flags & FLAG_ADJ_CASTLE) !== 0;
+  const isQCastle = (flags & FLAG_QCASTLE) !== 0;
   const isCastle = (flags & FLAG_CASTLE) !== 0;
   const isEp = (flags & FLAG_EP) !== 0;
   const isCap = (flags & FLAG_CAPTURE) !== 0;
   const rawPiece = probe.board[from];
   const movedOpponent = rawPiece !== 0 && (rawPiece > 0 ? 1 : -1) !== moverSide;
   const pieceType = Math.abs(rawPiece);
-  const capType = isEp ? 1 : isCap ? Math.abs(probe.board[to]) : 0;
+  const capType = isCastle || isQCastle || isAdjCastle ? 0 : isEp ? 1 : isCap ? Math.abs(probe.board[to]) : 0;
 
   const pieceName = PIECE_NAMES_8X8[pieceType] || 'Piece';
   const fromSq = sqToAlg(from);
@@ -1454,7 +2839,7 @@ function describe8x8MoveOnBoard(
   const promoName = promo ? PIECE_NAMES_8X8[promo] : null;
 
   probe.makeMove(matched);
-  const destSqNum = isCastle ? (moverSide === 1 ? probe.wkSq : probe.bkSq) : to;
+  const destSqNum = resolveMoveDest8x8(probe, from, to, flags, moverSide);
   const toSq = sqToAlg(destSqNum);
   const afterPieceType = Math.abs(probe.board[destSqNum]);
   const echoMorphedTo =
@@ -1469,20 +2854,22 @@ function describe8x8MoveOnBoard(
     terminalWinReason = 'extinction';
   }
 
+  const isRQ = probe.hasMod('queen-is-royal');
   const givesCheck = !probe.isNoCheckMode() && probe.isRoyalInCheck(-moverSide);
   const oppHasNoMoves = probe.turn !== moverSide && probe.generateLegalMoves().length === 0;
-  const isCheckmate = givesCheck && oppHasNoMoves && probe.isKingAttacked(-moverSide);
-  if (!terminalWinReason && givesCheck && oppHasNoMoves && probe.hasMod('queen-is-royal') && probe.isRoyalQueenAttacked(-moverSide)) {
+  const isCheckmate = givesCheck && oppHasNoMoves && !isRQ && probe.isKingAttacked(-moverSide);
+  if (!terminalWinReason && givesCheck && oppHasNoMoves && isRQ && probe.isRoyalQueenAttacked(-moverSide)) {
     terminalWinReason = 'queen-trapped';
   }
 
   const forkTargets: string[] = [];
-  if (!isCastle && !isAdjCastle && !movedOpponent) {
-    const moverVal = PIECE_VALUES[afterPieceType] ?? 100;
+  if (!isCastle && !isQCastle && !isAdjCastle && !movedOpponent) {
+    const moverVal = pieceVal8x8(afterPieceType, isRQ) || 100;
     const attacked = getDirectAttackedEnemies8x8(probe, destSqNum, moverSide);
     for (const t of attacked) {
-      const tVal = PIECE_VALUES[t.pieceType] ?? 0;
-      if (t.pieceType === 6 || (tVal >= 320 && (tVal > moverVal || tVal >= 500 || !probe.isSquareAttacked(t.sq, -moverSide)))) {
+      const tVal = pieceVal8x8(t.pieceType, isRQ);
+      const isRoyalTarget = isRQ ? t.pieceType === 5 : t.pieceType === 6;
+      if (isRoyalTarget || (tVal >= 320 && (tVal > moverVal || tVal >= 500 || !probe.isSquareAttacked(t.sq, -moverSide)))) {
         forkTargets.push(`${oppLbl}'s ${PIECE_NAMES_8X8[t.pieceType]} on ${sqToAlg(t.sq)}`);
       }
     }
@@ -1494,7 +2881,12 @@ function describe8x8MoveOnBoard(
       ? `${moverLbl} takes control of ${oppLbl}'s ${pieceName} on ${fromSq} and moves it to ${toSq} (capturing ${moverLbl}'s ${capturedName})`
       : `${moverLbl} takes control of ${oppLbl}'s ${pieceName} on ${fromSq} and moves it to ${toSq}`;
   } else if (isAdjCastle) {
-    actionPhrase = `${moverLbl} executes a Swap Castle (${san}), switching the King on ${fromSq} with the adjacent Rook on ${toSq}`;
+    actionPhrase = `${moverLbl} executes a Swap Castle (${san}), switching the ${pieceName} on ${fromSq} with the adjacent Rook on ${toSq}`;
+  } else if (isQCastle) {
+    actionPhrase =
+      san.startsWith('Q-O-O-O')
+        ? `${moverLbl} castles the Royal Queen queenside (${san}), tucking the Queen onto ${toSq} and activating the Rook`
+        : `${moverLbl} castles the Royal Queen kingside (${san}), moving the Queen to ${toSq} and activating the Rook`;
   } else if (isCastle) {
     actionPhrase =
       san.startsWith('O-O-O')
@@ -1516,8 +2908,8 @@ function describe8x8MoveOnBoard(
   }
 
   if (givesCheck && !isCheckmate && !terminalWinReason) {
-    actionPhrase += probe.hasMod('queen-is-royal') && probe.isRoyalQueenAttacked(-moverSide)
-      ? `, attacking ${oppLbl}'s Royal Queen`
+    actionPhrase += isRQ && probe.isRoyalQueenAttacked(-moverSide)
+      ? `, checking ${oppLbl}'s Royal Queen`
       : ' with check';
   }
 
@@ -1530,7 +2922,7 @@ function describe8x8MoveOnBoard(
     capturedName,
     promoName,
     echoMorphedTo,
-    isCastle,
+    isCastle: isCastle || isQCastle,
     isAdjCastle,
     movedOpponent,
     givesCheck,
@@ -1584,7 +2976,7 @@ function uciLineToSan8x8(
     probe.makeMove(m);
 
     if (probe.isTerminalLoss(probe.turn) || (!probe.isNoCheckMode() && probe.isRoyalInCheck(probe.turn) && probe.generateLegalMoves().length === 0)) {
-      const destSq = (moveFlags(m) & FLAG_CASTLE) !== 0 ? (probe.turn === -1 ? probe.wkSq : probe.bkSq) : moveTo(m);
+      const destSq = resolveMoveDest8x8(probe, moveFrom(m), moveTo(m), moveFlags(m), -probe.turn);
       mateSquare = sqToAlg(destSq);
       break;
     }
@@ -1602,6 +2994,7 @@ function findExposedPieceOnBoard8x8(
 ): string | null {
   const probe = new FastChessEngine();
   probe.loadFen(fenAfter, undefined, variant, modifiers);
+  const isRQ = probe.hasMod('queen-is-royal');
   const moverLbl = sideLabel(moverSide);
   const oppLbl = sideLabel(-moverSide);
   let worstHanging: { val: number; text: string } | null = null;
@@ -1612,11 +3005,12 @@ function findExposedPieceOnBoard8x8(
       const p = probe.board[sq];
       if (p === 0 || p * moverSide <= 0) continue;
       const pType = Math.abs(p);
-      if (pType === 6 && !probe.isNoCheckMode()) continue;
-      const val = pType === 6 ? 1200 : PIECE_VALUES[pType];
+      if (pType === 6 && !probe.isNoCheckMode() && !isRQ) continue;
+      if (pType === 5 && isRQ) continue;
+      const val = pType === 6 ? (isRQ ? 160 : 1200) : PIECE_VALUES[pType];
       const att = findLowestAttacker8x8(probe, sq, -moverSide);
       if (!att) continue;
-      const attVal = PIECE_VALUES[att.pieceType];
+      const attVal = pieceVal8x8(att.pieceType, isRQ);
       const defended = probe.isSquareAttacked(sq, moverSide);
       if ((!defended && val >= 320) || attVal < val - 150) {
         const netRisk = defended ? val - attVal : val;
@@ -1635,6 +3029,146 @@ function findExposedPieceOnBoard8x8(
 // ============================================================================
 // TINY HOUSE 4x4 MOVE CLASSIFICATION & BOARD-GROUNDED EXPLANATIONS
 // ============================================================================
+
+function explainBrilliantWhyTinyhouse(
+  fenBefore: string,
+  playedMove: number,
+  moverSide: number,
+  sacPieceName: string,
+  sacSqAlg: string,
+  modifiers: GameModifierId[] = [],
+  subMovesLeft?: number,
+): { shortWhy: string; detailWhy: string } {
+  const moverLbl = sideLabel(moverSide);
+  const oppLbl = sideLabel(-moverSide);
+  const probe = new TinyhouseEngine();
+  probe.loadFen(fenBefore, undefined, modifiers, subMovesLeft);
+
+  if (!probe.makeMove(playedMove)) {
+    return {
+      shortWhy: `${moverLbl} sacrifices the ${sacPieceName} on ${sacSqAlg} for a decisive attack.`,
+      detailWhy: `${moverLbl} offers the ${sacPieceName} on ${sacSqAlg} to unleash a decisive tactical strike.`,
+    };
+  }
+
+  const oppLegal = probe.generateLegalMoves();
+  const acceptMoves = oppLegal.filter((m) => !thMoveIsDrop(m) && thSqToAlg(thMoveTo(m)) === sacSqAlg);
+  if (acceptMoves.length === 0) {
+    const inCheck = !probe.isNoCheckMode() && probe.isInCheck(-moverSide);
+    return inCheck
+      ? {
+          shortWhy: `${oppLbl} cannot even take the ${sacPieceName} because ${oppLbl}'s King is in check.`,
+          detailWhy: `${moverLbl} leaves the ${sacPieceName} en prise on ${sacSqAlg}, and ${oppLbl} cannot legally take it because ${oppLbl}'s King is in check.`,
+        }
+      : {
+          shortWhy: `${oppLbl} cannot legally capture the ${sacPieceName} on ${sacSqAlg} without exposing the King.`,
+          detailWhy: `${moverLbl} places the ${sacPieceName} on ${sacSqAlg}, where ${oppLbl} cannot legally capture it because the would-be capturer is pinned to the King.`,
+        };
+  }
+
+  acceptMoves.sort((a, b) => {
+    const tA = Math.abs(probe.board[thMoveFrom(a)]);
+    const tB = Math.abs(probe.board[thMoveFrom(b)]);
+    const vA = tA === 5 ? 20000 : (TH_BOARD_VALUE[tA] ?? 999);
+    const vB = tB === 5 ? 20000 : (TH_BOARD_VALUE[tB] ?? 999);
+    return vA - vB;
+  });
+  const acceptMove = acceptMoves[0];
+  const acceptSan = probe.moveToSan(acceptMove);
+  probe.makeMove(acceptMove);
+
+  const refBest = probe.searchAllRootMoves(4, 90)[0];
+  if (!refBest) {
+    return {
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} breaks through decisively.`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl}'s attack breaks straight through.`,
+    };
+  }
+
+  const pMove = refBest.move;
+  const pSan = probe.moveToSan(pMove);
+  const pIsDrop = thMoveIsDrop(pMove);
+  const pFrom = thMoveFrom(pMove);
+  const pTo = thMoveTo(pMove);
+  const pType = pIsDrop ? pFrom - 15 : Math.abs(probe.board[pFrom]);
+  const pName = TH_PIECE_NAME[pType] || 'Piece';
+  const pCapType = !pIsDrop && thMoveIsCapture(pMove) ? Math.abs(probe.board[pTo]) : 0;
+  const pPromo = thMovePromo(pMove);
+  const refEval = scoreToEval(refBest.scoreWhite, refBest.mate);
+
+  probe.makeMove(pMove);
+  const afterType = Math.abs(probe.board[pTo]);
+  const afterName = TH_PIECE_NAME[afterType] || pName;
+  const givesCheck = !probe.isNoCheckMode() && probe.isInCheck(-moverSide);
+  const oppAfter = probe.turn !== moverSide ? probe.generateLegalMoves() : [1];
+  const isImmediateWin =
+    probe.isTerminalWin(moverSide) || (!probe.isNoCheckMode() && oppAfter.length === 0);
+
+  if (isImmediateWin) {
+    const winWord = givesCheck ? 'delivers checkmate' : 'seals a winning stalemate';
+    return {
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} ${winWord} with ${pSan}!`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} immediately ${winWord} with ${pSan}!`,
+    };
+  }
+
+  const attacked = getDirectAttackedEnemiesTinyhouse(probe, pTo, moverSide).filter(
+    (t) =>
+      t.pieceType === 5 ||
+      t.pieceType === 4 ||
+      t.pieceType === 3 ||
+      (TH_BOARD_VALUE[t.pieceType] ?? 0) > (TH_BOARD_VALUE[afterType] ?? 0),
+  );
+  attacked.sort((a, b) => (b.pieceType === 5 ? 20000 : TH_BOARD_VALUE[b.pieceType] ?? 0) - (a.pieceType === 5 ? 20000 : TH_BOARD_VALUE[a.pieceType] ?? 0));
+
+  if (attacked.length >= 2) {
+    const mappedForLabel = attacked.map((t) => ({
+      pieceType: t.pieceType === 5 ? 6 : t.pieceType === 4 ? 5 : t.pieceType,
+      sq: t.sq,
+    }));
+    const adj = forkCountLabel(mappedForLabel);
+    const targetNames = attacked
+      .slice(0, 4)
+      .map((t) => `${TH_PIECE_NAME[t.pieceType]} on ${thSqToAlg(t.sq)}`);
+    const mateSuffix =
+      refBest.score > TH_MATE_SCORE - 200
+        ? ` (forcing a win in ${refBest.mate ? Math.abs(refBest.mate) : 2})`
+        : '';
+    return {
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} has a ${adj}${afterName} fork (${pSan})${mateSuffix}!`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} has a ${adj}${afterName} fork with ${pSan}, attacking ${oppLbl}'s ${formatListNatural(targetNames)}${mateSuffix}!`,
+    };
+  }
+
+  if (refBest.score > TH_MATE_SCORE - 200) {
+    const mNum = refBest.mate ? Math.abs(refBest.mate) : 2;
+    return {
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} forces a win in ${mNum} with ${pSan}!`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} forces checkmate or winning stalemate in ${mNum} starting with ${pSan}!`,
+    };
+  }
+
+  if (pPromo > 0) {
+    const promoName = TH_PIECE_NAME[pPromo] || 'Queen';
+    return {
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} promotes to a ${promoName} with ${pSan}!`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} promotes into a ${promoName} with ${pSan}!`,
+    };
+  }
+
+  if (pCapType >= 3) {
+    const capName = TH_PIECE_NAME[pCapType];
+    return {
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} wins ${oppLbl}'s ${capName} with ${pSan}!`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} immediately wins ${oppLbl}'s ${capName} on ${thSqToAlg(pTo)} with ${pSan}!`,
+    };
+  }
+
+  return {
+    shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} punishes it with ${pSan}${givesCheck ? ' with check' : ''} (${formatEvalReadable(refEval)}).`,
+    detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} strikes back with ${pSan}${givesCheck ? ', checking the King' : ''} for a decisive advantage (${formatEvalReadable(refEval)}).`,
+  };
+}
 
 function analyzeTinyhouseMove(
   th: TinyhouseEngine,
@@ -1814,25 +3348,64 @@ function analyzeTinyhouseMove(
       : '';
   const replyClause = firstReplyDetail ? ` Strongest reply: ${firstReplyDetail}.` : '';
 
-  const isNotAlreadyCrushing = bestCp < 650 && bestCp > -250;
+  const isForcedMateSac =
+    bestCp > TH_MATE_SCORE - 200 && playedCp >= bestCp - 2 && (!secondItem || secondItem.score < 550);
+  const isNotAlreadyCrushing = (bestCp < 650 && bestCp > -250) || isForcedMateSac;
   if (sacInfo.isSacrifice && isNotAlreadyCrushing && (wpLoss <= 0.03 || playedCp >= 220) && cpLoss <= 50) {
-    const sacPhrase =
-      sacInfo.sacPieceName && sacInfo.sacSquare
-        ? sacInfo.attackerPieceName && sacInfo.attackerSquare
-          ? `sacrificing ${moverLbl}'s ${sacInfo.sacPieceName} on ${sacInfo.sacSquare} (which ${oppLbl}'s ${sacInfo.attackerPieceName} on ${sacInfo.attackerSquare} can take)`
-          : `sacrificing ${moverLbl}'s ${sacInfo.sacPieceName} on ${sacInfo.sacSquare}`
-        : `sacrificing ${moverLbl}'s ${pieceName} on ${toSquare}`;
+    const exactSacPiece = sacInfo.sacPieceName ?? pieceName;
+    const exactSacSq = sacInfo.sacSquare ?? toSquare;
+    const why = explainBrilliantWhyTinyhouse(
+      fenBefore,
+      playedItem.move,
+      moverSide,
+      exactSacPiece,
+      exactSacSq,
+      modifiers,
+      subMovesLeft,
+    );
     return {
       classification: 'brilliant',
       evalBefore,
       evalAfter,
       bestMoveSan,
-      comment: mateClause
-        ? `${san} is Brilliant! Sacrifice ${mateClause}.`
-        : `${san} is Brilliant! Sacrificing the ${sacInfo.sacPieceName ?? pieceName} on ${sacInfo.sacSquare ?? toSquare}.`,
-      detailedExplanation: mateClause
-        ? `${san} is a brilliant move, ${sacPhrase} and ${mateClause}!${forkClause}`
-        : `${actionPhrase} — a brilliant tactic ${sacPhrase} to dominate the 4×4 board (${formatEvalReadable(evalAfter)}).${forkClause}${replyClause}`,
+      comment: `${san} is Brilliant! ${why.shortWhy}`,
+      detailedExplanation: `Brilliant sacrifice! ${why.detailWhy}${/fork|checkmate|stalemate/i.test(why.detailWhy) ? '' : forkClause}`,
+      pvSan: fullPvSan,
+    };
+  }
+
+  const thBestIsMate = bestCp > TH_MATE_SCORE - 200;
+  const thPlayedIsMate = playedCp > TH_MATE_SCORE - 200;
+  const thMatePlyDelay = thBestIsMate && thPlayedIsMate ? Math.max(0, bestCp - playedCp) : 0;
+
+  if (thBestIsMate && (!thPlayedIsMate || thMatePlyDelay >= 2)) {
+    const bestM = bestItem.mate !== null ? Math.abs(bestItem.mate) : null;
+    const playedM = playedItem.mate !== null ? Math.abs(playedItem.mate) : null;
+    if (!thPlayedIsMate || bestM === 1 || thMatePlyDelay >= 4) {
+      return {
+        classification: 'miss',
+        evalBefore,
+        evalAfter,
+        bestMoveSan,
+        comment: bestM
+          ? `${san} is a Miss — ${bestMoveSan} forced a win in ${bestM}.`
+          : `${san} is a Miss — ${bestMoveSan} was winning faster.`,
+        detailedExplanation:
+          thPlayedIsMate && bestM && playedM
+            ? `${actionPhrase}, which delays the forced win from ${bestM} moves to ${playedM} moves. Playing ${bestMoveSan} finished faster.`
+            : `${actionPhrase}, missing a forced win${bestM ? ` in ${bestM}` : ''}! Playing ${bestMoveSan} sealed the game.`,
+        pvSan: fullPvSan,
+      };
+    }
+    return {
+      classification: 'inaccuracy',
+      evalBefore,
+      evalAfter,
+      bestMoveSan,
+      comment: bestM
+        ? `${san} is an Inaccuracy — ${bestMoveSan} forced a win in ${bestM}.`
+        : `${san} is an Inaccuracy — ${bestMoveSan} won faster.`,
+      detailedExplanation: `${actionPhrase}, delaying the forced win${bestM && playedM ? ` from ${bestM} to ${playedM} moves` : ''}. Playing ${bestMoveSan} was more clinical.`,
       pvSan: fullPvSan,
     };
   }
@@ -1855,7 +3428,7 @@ function analyzeTinyhouseMove(
     }
   }
 
-  if (playedItem.uci === bestItem.uci || (cpLoss <= 8 && wpLoss <= 0.008)) {
+  if (playedItem.uci === bestItem.uci || (!thBestIsMate && cpLoss <= 8 && wpLoss <= 0.008) || (thBestIsMate && thPlayedIsMate && thMatePlyDelay === 0)) {
     return {
       classification: 'best',
       evalBefore,
@@ -1937,6 +3510,374 @@ function analyzeTinyhouseMove(
 }
 
 // ============================================================================
+// 8x8 BRILLIANT SACRIFICE REFUTATION EXPLAINER
+// ============================================================================
+
+function detectPinOrSkewer8x8(
+  engine: FastChessEngine,
+  fromSq: number,
+  moverSide: number,
+): { kind: 'pin' | 'skewer'; frontType: number; frontSq: number; backType: number; backSq: number } | null {
+  const b = engine.board;
+  const pieceType = Math.abs(b[fromSq]);
+  if (pieceType !== 3 && pieceType !== 4 && pieceType !== 5) return null;
+  const maxStep = engine.hasMod('max-range-3') ? 3 : 7;
+  const dirs =
+    pieceType === 3
+      ? [-17, -15, 15, 17]
+      : pieceType === 4
+        ? [-16, 16, -1, 1]
+        : [-17, -15, 15, 17, -16, 16, -1, 1];
+
+  let best: { score: number; kind: 'pin' | 'skewer'; frontType: number; frontSq: number; backType: number; backSq: number } | null = null;
+  for (const d of dirs) {
+    let sq = fromSq + d;
+    let step = 1;
+    let front: { type: number; sq: number } | null = null;
+    while ((sq & 0x88) === 0 && step <= maxStep) {
+      const p = b[sq];
+      if (p !== 0) {
+        if (p * moverSide > 0) break; // blocked by own piece
+        const t = Math.abs(p);
+        if (!front) {
+          front = { type: t, sq };
+        } else {
+          const backVal = t === 6 ? 20000 : (PIECE_VALUES[t] ?? 0);
+          const frontVal = front.type === 6 ? 20000 : (PIECE_VALUES[front.type] ?? 0);
+          if (t === 6 && frontVal >= 320 && !engine.isNoCheckMode()) {
+            const sc = frontVal + 500;
+            if (!best || sc > best.score) {
+              best = { score: sc, kind: 'pin', frontType: front.type, frontSq: front.sq, backType: t, backSq: sq };
+            }
+          } else if (front.type === 6 && backVal >= 500) {
+            const sc = backVal + 600;
+            if (!best || sc > best.score) {
+              best = { score: sc, kind: 'skewer', frontType: front.type, frontSq: front.sq, backType: t, backSq: sq };
+            }
+          } else if (frontVal >= 500 && backVal >= 500 && frontVal >= backVal) {
+            const sc = backVal + 200;
+            if (!best || sc > best.score) {
+              best = { score: sc, kind: 'skewer', frontType: front.type, frontSq: front.sq, backType: t, backSq: sq };
+            }
+          } else if (backVal >= 900 && frontVal >= 320 && frontVal < backVal) {
+            const sc = frontVal + 150;
+            if (!best || sc > best.score) {
+              best = { score: sc, kind: 'pin', frontType: front.type, frontSq: front.sq, backType: t, backSq: sq };
+            }
+          }
+          break;
+        }
+      }
+      sq += d;
+      step++;
+    }
+  }
+  return best
+    ? { kind: best.kind, frontType: best.frontType, frontSq: best.frontSq, backType: best.backType, backSq: best.backSq }
+    : null;
+}
+
+function getForkTargets8x8(
+  probe: FastChessEngine,
+  fromSq: number,
+  moverSide: number,
+  moverPieceType: number,
+): Array<{ pieceType: number; sq: number }> {
+  const moverVal = PIECE_VALUES[moverPieceType] ?? 100;
+  const targets = getDirectAttackedEnemies8x8(probe, fromSq, moverSide).filter((t) => {
+    const tVal = PIECE_VALUES[t.pieceType] ?? 0;
+    return (
+      t.pieceType === 6 ||
+      tVal >= 500 ||
+      tVal > moverVal ||
+      (tVal >= 320 && !probe.isSquareAttacked(t.sq, -moverSide))
+    );
+  });
+  targets.sort(
+    (a, b) =>
+      (b.pieceType === 6 ? 20000 : (PIECE_VALUES[b.pieceType] ?? 0)) -
+      (a.pieceType === 6 ? 20000 : (PIECE_VALUES[a.pieceType] ?? 0)),
+  );
+  return targets;
+}
+
+function explainBrilliantWhy8x8(
+  fenAfter: string,
+  moverSide: number,
+  sacPieceName: string,
+  sacSqAlg: string,
+  attackerSqAlg: string | null,
+  variant: Standard8x8Variant,
+  modifiers: GameModifierId[] = [],
+  subMovesLeft?: number,
+  mateClause?: string,
+): { shortWhy: string; detailWhy: string } {
+  const moverLbl = sideLabel(moverSide);
+  const oppLbl = sideLabel(-moverSide);
+  const probe = new FastChessEngine();
+  probe.loadFen(fenAfter, undefined, variant, modifiers, subMovesLeft);
+
+  // Special case: Double Move or similar modifier where mover still has a turn
+  if (probe.turn === moverSide) {
+    const nextBest = probe.searchAllRootMoves(3, 85)[0];
+    if (nextBest) {
+      const nSan = probe.moveToSan(nextBest.move);
+      return {
+        shortWhy: `${moverLbl} sacrifices the ${sacPieceName} to follow up immediately with ${nSan}!`,
+        detailWhy: `${moverLbl} leaves the ${sacPieceName} on ${sacSqAlg} to strike immediately with ${nSan}!`,
+      };
+    }
+  }
+
+  const isRQ = probe.hasMod('queen-is-royal');
+  const royalName = isRQ ? 'Royal Queen' : 'King';
+  const oppLegal = probe.generateLegalMoves();
+  const acceptMoves = oppLegal.filter(
+    (m) => (moveFlags(m) & (FLAG_CASTLE | FLAG_QCASTLE)) === 0 && sqToAlg(moveTo(m)) === sacSqAlg,
+  );
+
+  if (acceptMoves.length === 0) {
+    const inCheck = !probe.isNoCheckMode() && probe.isRoyalInCheck(-moverSide);
+    if (inCheck) {
+      return {
+        shortWhy: `${oppLbl} cannot even take the ${sacPieceName} because ${oppLbl}'s ${royalName} is in check${mateClause ? `, ${mateClause}` : ''}.`,
+        detailWhy: `${moverLbl} leaves the ${sacPieceName} en prise on ${sacSqAlg}, and ${oppLbl} cannot legally take it because ${oppLbl}'s ${royalName} is in check${mateClause ? `, ${mateClause}` : ''}.`,
+      };
+    }
+    return {
+      shortWhy: `${oppLbl} cannot legally take the ${sacPieceName} on ${sacSqAlg} because the attacker is pinned to the ${royalName}.`,
+      detailWhy: `${moverLbl} puts the ${sacPieceName} on ${sacSqAlg}, where ${oppLbl} cannot legally capture it because the would-be capturer is pinned to the ${royalName}${mateClause ? `, ${mateClause}` : ''}.`,
+    };
+  }
+
+  // Prefer the known lowest attacker if legal, otherwise lowest-value legal capturer
+  acceptMoves.sort((a, b) => {
+    const aMatch = attackerSqAlg && sqToAlg(moveFrom(a)) === attackerSqAlg ? 0 : 1;
+    const bMatch = attackerSqAlg && sqToAlg(moveFrom(b)) === attackerSqAlg ? 0 : 1;
+    if (aMatch !== bMatch) return aMatch - bMatch;
+    const tA = Math.abs(probe.board[moveFrom(a)]);
+    const tB = Math.abs(probe.board[moveFrom(b)]);
+    const vA = pieceVal8x8(tA, isRQ) || 999;
+    const vB = pieceVal8x8(tB, isRQ) || 999;
+    return vA - vB;
+  });
+
+  const acceptMove = acceptMoves[0];
+  const acceptSan = probe.moveToSan(acceptMove);
+  probe.makeMove(acceptMove);
+
+  const refBest = probe.searchAllRootMoves(4, 115)[0];
+  if (!refBest) {
+    return {
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} breaks through${mateClause ? `, ${mateClause}` : ' decisively'}.`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl}'s attack breaks straight through${mateClause ? `, ${mateClause}` : ''}.`,
+    };
+  }
+
+  const pMove = refBest.move;
+  const pSan = probe.moveToSan(pMove);
+  const pFrom = moveFrom(pMove);
+  const pTo = moveTo(pMove);
+  const pFlags = moveFlags(pMove);
+  const pPromo = movePromo(pMove);
+  const pType = Math.abs(probe.board[pFrom]);
+  const pName = PIECE_NAMES_8X8[pType] || 'Piece';
+  const pCapType =
+    (pFlags & FLAG_EP) !== 0
+      ? 1
+      : (pFlags & FLAG_CAPTURE) !== 0
+        ? Math.abs(probe.board[pTo])
+        : 0;
+  const refEval = scoreToEval(refBest.scoreWhite, refBest.mate);
+
+  probe.makeMove(pMove);
+  const pDest = resolveMoveDest8x8(probe, pFrom, pTo, pFlags, moverSide);
+  const afterType = Math.abs(probe.board[pDest]);
+  const afterName = PIECE_NAMES_8X8[afterType] || pName;
+  const givesCheck = !probe.isNoCheckMode() && probe.isRoyalInCheck(-moverSide);
+  const oppReplies = probe.turn !== moverSide ? probe.generateLegalMoves() : [1];
+  const isImmediateMate =
+    probe.isTerminalWin(moverSide) || (givesCheck && oppReplies.length === 0);
+
+  // 1. Immediate checkmate / terminal win
+  if (isImmediateMate) {
+    return {
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} delivers checkmate with ${pSan}!`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} delivers immediate checkmate with ${pSan}!`,
+    };
+  }
+
+  // 2. Multi-way / Royal Fork on the immediate refutation move
+  const isPCastle = (pFlags & (FLAG_CASTLE | FLAG_QCASTLE)) !== 0;
+  const rawAttacked = !isPCastle ? getDirectAttackedEnemies8x8(probe, pDest, moverSide) : [];
+  const forkTargets = !isPCastle ? getForkTargets8x8(probe, pDest, moverSide, afterType) : [];
+  if (forkTargets.length >= 2) {
+    const adj = forkCountLabel(forkTargets);
+    const targetNames = forkTargets
+      .slice(0, 4)
+      .map((t) => `${PIECE_NAMES_8X8[t.pieceType]} on ${sqToAlg(t.sq)}`);
+    const mateSuffix =
+      refBest.score > MATE_SCORE - 200
+        ? ` and forces checkmate in ${refBest.mate ? Math.abs(refBest.mate) : 2}`
+        : '';
+    return {
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} has a ${adj}${afterName} fork (${pSan})${mateSuffix}!`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} has a ${adj}${afterName} fork with ${pSan}, simultaneously attacking ${oppLbl}'s ${formatListNatural(targetNames)}${mateSuffix}!`,
+    };
+  }
+
+  // 3. Forced checkmate in N
+  if (refBest.score > MATE_SCORE - 200) {
+    const mNum = refBest.mate ? Math.abs(refBest.mate) : 2;
+    return {
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} forces checkmate in ${mNum} with ${pSan}!`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} forces checkmate in ${mNum} starting with ${pSan}!`,
+    };
+  }
+
+  // 4. Discovered check (opponent royal is in check, but NOT directly from the moved piece's new square)
+  const royalTargetType = isRQ ? 5 : 6;
+  const directCheckByMovedPiece = rawAttacked.some((t) => t.pieceType === royalTargetType);
+  if (givesCheck && !directCheckByMovedPiece && !isPCastle) {
+    const capExtra =
+      pCapType >= 3 ? ` while capturing ${oppLbl}'s ${PIECE_NAMES_8X8[pCapType]}` : '';
+    return {
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} unleashes a discovered check with ${pSan}${capExtra}!`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} unleashes a discovered check with ${pSan}${capExtra}!`,
+    };
+  }
+
+  // 5. Pawn promotion
+  if (pPromo > 0) {
+    const promoName = PIECE_NAMES_8X8[pPromo] || 'Queen';
+    return {
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} promotes to a ${promoName} with ${pSan}!`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} promotes a pawn into a ${promoName} with ${pSan}!`,
+    };
+  }
+
+  // 6. Direct Queen win
+  if (pCapType === 5) {
+    return {
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} wins ${oppLbl}'s Queen with ${pSan}!`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} immediately wins ${oppLbl}'s Queen on ${sqToAlg(pTo)} with ${pSan}!`,
+    };
+  }
+
+  // 7. 2-move tactical follow-up (e.g. check -> Queen win, check -> multi-way fork, check -> promotion/mate)
+  if (probe.turn === -moverSide && oppReplies.length > 0) {
+    const oppDef = probe.searchAllRootMoves(2, 45)[0];
+    if (oppDef && probe.makeMove(oppDef.move)) {
+      const followBest = probe.searchAllRootMoves(2, 45)[0];
+      if (followBest && probe.turn === moverSide) {
+        const fMove = followBest.move;
+        const fSan = probe.moveToSan(fMove);
+        const fFrom = moveFrom(fMove);
+        const fTo = moveTo(fMove);
+        const fFlags = moveFlags(fMove);
+        const fPromo = movePromo(fMove);
+        const fType = Math.abs(probe.board[fFrom]);
+        const fCapType =
+          (fFlags & FLAG_EP) !== 0
+            ? 1
+            : (fFlags & FLAG_CAPTURE) !== 0
+              ? Math.abs(probe.board[fTo])
+              : 0;
+
+        probe.makeMove(fMove);
+        const fDest = resolveMoveDest8x8(probe, fFrom, fTo, fFlags, moverSide);
+        const fAfterType = Math.abs(probe.board[fDest]);
+        const fAfterName = PIECE_NAMES_8X8[fAfterType] || PIECE_NAMES_8X8[fType] || 'Piece';
+        const fCheck = !probe.isNoCheckMode() && probe.isRoyalInCheck(-moverSide);
+        const fMate =
+          probe.isTerminalWin(moverSide) ||
+          (fCheck && probe.turn !== moverSide && probe.generateLegalMoves().length === 0);
+
+        if (fMate) {
+          return {
+            shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} plays ${pSan} followed by ${fSan}, delivering checkmate!`,
+            detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} plays ${pSan} and follows up with ${fSan}, checkmating ${oppLbl}!`,
+          };
+        }
+
+        const fForks = (fFlags & (FLAG_CASTLE | FLAG_QCASTLE)) === 0 ? getForkTargets8x8(probe, fDest, moverSide, fAfterType) : [];
+        if (fForks.length >= 2) {
+          const adj = forkCountLabel(fForks);
+          const targetNames = fForks
+            .slice(0, 4)
+            .map((t) => `${PIECE_NAMES_8X8[t.pieceType]} on ${sqToAlg(t.sq)}`);
+          return {
+            shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} plays ${pSan} into a ${adj}${fAfterName} fork (${fSan})!`,
+            detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} plays ${pSan} followed by a ${adj}${fAfterName} fork (${fSan}), attacking ${oppLbl}'s ${formatListNatural(targetNames)}!`,
+          };
+        }
+
+        if (fPromo > 0) {
+          const promoName = PIECE_NAMES_8X8[fPromo] || 'Queen';
+          return {
+            shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} plays ${pSan} and promotes to a ${promoName} (${fSan})!`,
+            detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} plays ${pSan} and promotes a pawn into a ${promoName} with ${fSan}!`,
+          };
+        }
+
+        if (fCapType >= 4 && fCapType > pCapType) {
+          const capName = PIECE_NAMES_8X8[fCapType];
+          return {
+            shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} plays ${pSan} followed by ${fSan}, winning ${oppLbl}'s ${capName}!`,
+            detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} plays ${pSan} followed by ${fSan}, winning ${oppLbl}'s ${capName} on ${sqToAlg(fTo)}!`,
+          };
+        }
+      }
+      // Restore probe to state right after pMove for pin/skewer check below
+      probe.loadFen(fenAfter, undefined, variant, modifiers, subMovesLeft);
+      probe.makeMove(acceptMove);
+      probe.makeMove(pMove);
+    }
+  }
+
+  // 8. Direct Rook win
+  if (pCapType === 4) {
+    return {
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} wins ${oppLbl}'s Rook with ${pSan}!`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} immediately wins ${oppLbl}'s Rook on ${sqToAlg(pTo)} with ${pSan}!`,
+    };
+  }
+
+  // 9. Pin or Skewer created by pMove
+  const pinSkewer = detectPinOrSkewer8x8(probe, pDest, moverSide);
+  if (pinSkewer) {
+    const frontName = PIECE_NAMES_8X8[pinSkewer.frontType];
+    const backName = PIECE_NAMES_8X8[pinSkewer.backType];
+    const frontAlg = sqToAlg(pinSkewer.frontSq);
+    const backAlg = sqToAlg(pinSkewer.backSq);
+    if (pinSkewer.kind === 'skewer') {
+      return {
+        shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} skewers ${oppLbl}'s ${frontName} and ${backName} with ${pSan}!`,
+        detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} plays ${pSan}, skewering ${oppLbl}'s ${frontName} on ${frontAlg} and ${backName} on ${backAlg}!`,
+      };
+    }
+    return {
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} pins ${oppLbl}'s ${frontName} to the ${backName} with ${pSan}!`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} plays ${pSan}, pinning ${oppLbl}'s ${frontName} on ${frontAlg} to the ${backName} on ${backAlg}!`,
+    };
+  }
+
+  // 10. Minor piece capture or concrete crushing continuation
+  if (pCapType >= 2) {
+    const capName = PIECE_NAMES_8X8[pCapType];
+    return {
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} wins ${oppLbl}'s ${capName} with ${pSan} (${formatEvalReadable(refEval)}).`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} wins ${oppLbl}'s ${capName} on ${sqToAlg(pTo)} with ${pSan} for a winning position (${formatEvalReadable(refEval)}).`,
+    };
+  }
+
+  return {
+    shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} punishes it with ${pSan}${givesCheck ? ' with check' : ''} (${formatEvalReadable(refEval)}).`,
+    detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} strikes back with ${pSan}${givesCheck ? ', checking the King' : ''} to seize a decisive advantage (${formatEvalReadable(refEval)}).`,
+  };
+}
+
+// ============================================================================
 // UNIFIED MOVE ANALYSIS ENTRYPOINT
 // ============================================================================
 
@@ -1952,10 +3893,15 @@ export function analyzeAndClassifyMove(
   thEngine?: TinyhouseEngine,
   modifiers: GameModifierId[] = [],
   subMovesLeft?: number,
+  bigEngine?: BigBoardEngine,
 ): MoveAnalysisResult {
   if (variant === 'tinyhouse') {
     const th = thEngine ?? new TinyhouseEngine();
     return analyzeTinyhouseMove(th, fenBefore, uci, san, fenAfter, historyFens, modifiers, subMovesLeft);
+  }
+  if (isBigBoardVariant(variant)) {
+    const big = bigEngine ?? new BigBoardEngine();
+    return analyzeBigBoardMove(big, fenBefore, uci, san, variant, historyFens, modifiers, subMovesLeft);
   }
 
   const v8 = variant as Standard8x8Variant;
@@ -2103,8 +4049,10 @@ export function analyzeAndClassifyMove(
       ? ` Strongest reply is ${afterPvSan[0]}${afterPvSan.length >= 2 ? `, followed by ${afterPvSan[1]}` : ''}.`
       : '';
 
-  // 1. BRILLIANT (names exact sacrificed piece, square, and opposing capturer!)
-  const isNotAlreadyCrushing = bestCp < 650 && bestCp > -250;
+  // 1. BRILLIANT — explains WHY the sacrifice is brilliant (what happens if the opponent takes it!)
+  const isForcedMateSac =
+    bestCp > MATE_SCORE - 200 && playedCp >= bestCp - 2 && (!secondItem || secondItem.score < 550);
+  const isNotAlreadyCrushing = (bestCp < 650 && bestCp > -250) || isForcedMateSac;
   if (
     sacInfo.isSacrifice &&
     isNotAlreadyCrushing &&
@@ -2113,34 +4061,78 @@ export function analyzeAndClassifyMove(
   ) {
     const exactSacPiece = sacInfo.sacPieceName ?? details.pieceName;
     const exactSacSq = sacInfo.sacSquare ?? details.toSq;
-    const capturerNote =
-      sacInfo.attackerPieceName && sacInfo.attackerSquare
-        ? `, which ${oppLbl}'s ${sacInfo.attackerPieceName} on ${sacInfo.attackerSquare} can take`
-        : '';
-
-    const sacVerb = sacInfo.isMovedPieceSac
-      ? `sacrificing ${moverLbl}'s ${exactSacPiece} on ${exactSacSq}${capturerNote}`
-      : `deliberately leaving ${moverLbl}'s ${exactSacPiece} on ${exactSacSq} en prise${capturerNote}`;
-
-    const detailedExplanation = mateClause
-      ? `Brilliant sacrifice! ${details.actionPhrase}, ${sacVerb} and ${mateClause}!${forkClause}`
-      : `Brilliant sacrifice! ${details.actionPhrase}, ${sacVerb} to seize a decisive tactical initiative (${formatEvalReadable(evalAfter)}).${forkClause}${oppReplyClause}`;
+    const why = explainBrilliantWhy8x8(
+      fenAfter,
+      moverSide,
+      exactSacPiece,
+      exactSacSq,
+      sacInfo.attackerSquare,
+      v8,
+      modifiers,
+      subMovesLeft,
+      mateClause,
+    );
 
     return {
       classification: 'brilliant',
       evalBefore,
       evalAfter,
       bestMoveSan,
-      comment: mateClause
-        ? `${san} is Brilliant! Sacrificing the ${exactSacPiece} on ${exactSacSq}, ${mateClause}.`
-        : `${san} is Brilliant! Sacrificing the ${exactSacPiece} on ${exactSacSq}.`,
-      detailedExplanation,
+      comment: `${san} is Brilliant! ${why.shortWhy}`,
+      detailedExplanation: `Brilliant sacrifice! ${why.detailWhy}${/fork|checkmate/i.test(why.detailWhy) ? '' : forkClause}`,
       pvSan: fullPvSan,
     };
   }
 
+  // 1b. MISSED OR DELAYED FORCED MATE (must run BEFORE Best/Excellent so shuffling M3 when M2 exists is never rated Best!)
+  const bestIsWinningMate = bestCp > MATE_SCORE - 200;
+  const playedIsWinningMate = playedCp > MATE_SCORE - 200;
+  const matePlyDelay = bestIsWinningMate && playedIsWinningMate ? Math.max(0, bestCp - playedCp) : 0;
+
+  if (bestIsWinningMate && (!playedIsWinningMate || matePlyDelay >= 2)) {
+    const bestMateMoves = bestItem.mate !== null ? Math.abs(bestItem.mate) : null;
+    const playedMateMoves = playedItem.mate !== null ? Math.abs(playedItem.mate) : null;
+    const missedIdea = bestMoveDesc
+      ? `${bestMoveSan} (${bestMoveDesc.actionPhrase})`
+      : bestMoveSan;
+
+    // Missing forced checkmate completely, missing Mate in 1, or delaying mate by 2+ full moves => Miss
+    if (!playedIsWinningMate || bestMateMoves === 1 || matePlyDelay >= 4) {
+      const detailedExplanation =
+        playedIsWinningMate && bestMateMoves && playedMateMoves
+          ? `${san} misses a much faster forced checkmate! Instead of ${details.actionPhrase} (mate in ${playedMateMoves}), playing ${missedIdea} forced checkmate in ${bestMateMoves}${bestPvMateSq ? ` on ${bestPvMateSq}` : ''}.`
+          : `${san} misses a forced checkmate! Instead of ${details.actionPhrase}, playing ${missedIdea} would have forced checkmate${bestMateMoves ? ` in ${bestMateMoves}` : ''}${bestPvMateSq ? ` on ${bestPvMateSq}` : ''}.`;
+
+      return {
+        classification: 'miss',
+        evalBefore,
+        evalAfter,
+        bestMoveSan,
+        comment: bestMateMoves
+          ? `${san} is a Miss — ${bestMoveSan} forced mate in ${bestMateMoves}.`
+          : `${san} is a Miss — ${bestMoveSan} forced checkmate.`,
+        detailedExplanation,
+        pvSan: bestPvLine.length > 0 ? bestPvLine : fullPvSan,
+      };
+    }
+
+    // Delayed a forced mate by 1 move (e.g. M2 -> M3) => Inaccuracy (never Best!)
+    const detailedExplanation = `${details.actionPhrase}, which delays forced checkmate${bestMateMoves && playedMateMoves ? ` from M${bestMateMoves} to M${playedMateMoves}` : ''}. Playing ${missedIdea} mated faster.`;
+    return {
+      classification: 'inaccuracy',
+      evalBefore,
+      evalAfter,
+      bestMoveSan,
+      comment: bestMateMoves
+        ? `${san} is an Inaccuracy — ${bestMoveSan} forced mate in ${bestMateMoves}.`
+        : `${san} is an Inaccuracy — ${bestMoveSan} mated faster.`,
+      detailedExplanation,
+      pvSan: bestPvLine.length > 0 ? bestPvLine : fullPvSan,
+    };
+  }
+
   // 2. GREAT
-  if (secondItem && (playedItem.uci === bestItem.uci || wpLoss <= 0.012)) {
+  if (secondItem && (playedItem.uci === bestItem.uci || (!bestIsWinningMate && wpLoss <= 0.012))) {
     const wpSecond = winProbability(secondItem.score);
     const gapWp = wpBest - wpSecond;
     const gapCp = bestCp - secondItem.score;
@@ -2163,7 +4155,11 @@ export function analyzeAndClassifyMove(
   }
 
   // 3. BEST
-  if (playedItem.uci === bestItem.uci || (cpLoss <= 6 && wpLoss <= 0.006)) {
+  if (
+    playedItem.uci === bestItem.uci ||
+    (bestIsWinningMate && playedIsWinningMate && matePlyDelay === 0) ||
+    (!bestIsWinningMate && cpLoss <= 6 && wpLoss <= 0.006)
+  ) {
     const detailedExplanation = mateClause
       ? `${san} is the top engine choice! ${details.actionPhrase}, ${mateClause}!${forkClause}`
       : `${san} is the best move. ${details.actionPhrase}, holding the evaluation at ${formatEvalReadable(evalAfter)}.${forkClause}${oppReplyClause}`;

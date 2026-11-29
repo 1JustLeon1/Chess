@@ -128,20 +128,52 @@ class ChessSoundEngine {
         this.playWoodTap(ctx, now, 340, 0.12, 0.04);
         break;
       case 'brilliant': {
-        const chord = [587.33, 880, 1174.66];
+        // Subtle anticipation swell while piece hovers (0ms -> 520ms)
+        const riseOsc = ctx.createOscillator();
+        const riseGain = ctx.createGain();
+        riseOsc.type = 'sine';
+        riseOsc.frequency.setValueAtTime(293.66, now);
+        riseOsc.frequency.exponentialRampToValueAtTime(587.33, now + 0.51);
+        riseGain.gain.setValueAtTime(0.001, now);
+        riseGain.gain.linearRampToValueAtTime(0.045, now + 0.44);
+        riseGain.gain.exponentialRampToValueAtTime(0.001, now + 0.53);
+        riseOsc.connect(riseGain);
+        riseGain.connect(ctx.destination);
+        riseOsc.start(now);
+        riseOsc.stop(now + 0.54);
+
+        // Deep bass impact + wood slam right at piece landing (530ms)
+        const impact = now + 0.53;
+        this.playWoodTap(ctx, impact, 190, 0.34, 0.09);
+
+        const sub = ctx.createOscillator();
+        const subGain = ctx.createGain();
+        sub.type = 'sine';
+        sub.frequency.setValueAtTime(118, impact);
+        sub.frequency.exponentialRampToValueAtTime(42, impact + 0.36);
+        subGain.gain.setValueAtTime(0.001, impact);
+        subGain.gain.linearRampToValueAtTime(0.26, impact + 0.012);
+        subGain.gain.exponentialRampToValueAtTime(0.001, impact + 0.42);
+        sub.connect(subGain);
+        subGain.connect(ctx.destination);
+        sub.start(impact);
+        sub.stop(impact + 0.44);
+
+        // Shimmering Brilliant crystalline chord bursting with the teal wave
+        const chord = [587.33, 739.99, 880, 1174.66, 1318.51];
         chord.forEach((f, idx) => {
-          const t = now + idx * 0.045;
+          const t = impact + idx * 0.032;
           const osc = ctx.createOscillator();
           const gain = ctx.createGain();
-          osc.type = 'sine';
+          osc.type = idx < 2 ? 'triangle' : 'sine';
           osc.frequency.setValueAtTime(f, t);
           gain.gain.setValueAtTime(0.001, t);
-          gain.gain.linearRampToValueAtTime(0.08, t + 0.012);
-          gain.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
+          gain.gain.linearRampToValueAtTime(0.075, t + 0.015);
+          gain.gain.exponentialRampToValueAtTime(0.001, t + 0.48);
           osc.connect(gain);
           gain.connect(ctx.destination);
           osc.start(t);
-          osc.stop(t + 0.25);
+          osc.stop(t + 0.5);
         });
         break;
       }

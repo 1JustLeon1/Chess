@@ -38,7 +38,7 @@ interface ChessBoardProps {
   showMoveRatings: boolean;
   selectedDropPiece?: AnyPieceSymbol | null;
   onClearDropPiece?: () => void;
-  lastMove: { from: BoardSquare; to: BoardSquare; classification?: MoveClassification } | null;
+  lastMove: { ply?: number; from: BoardSquare; to: BoardSquare; classification?: MoveClassification } | null;
   premove: Premove | null;
   onPlayerMove: (from: BoardSquare, to: BoardSquare, promotion?: AnyPieceSymbol) => void;
   onSetPremove: (pm: Premove | null) => void;
@@ -91,6 +91,33 @@ export function ChessBoard({
   const [selectedSquare, setSelectedSquare] = useState<BoardSquare | null>(null);
   const [pendingPromo, setPendingPromo] = useState<PendingPromotion | null>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
+  const [brilliantAnim, setBrilliantAnim] = useState<{
+    key: string;
+    from: BoardSquare;
+    to: BoardSquare;
+  } | null>(null);
+  const lastBrilliantKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (showMoveRatings && lastMove?.classification === 'brilliant') {
+      const key = `${lastMove.ply ?? ''}|${lastMove.from}|${lastMove.to}|${fen}`;
+      if (lastBrilliantKeyRef.current !== key) {
+        lastBrilliantKeyRef.current = key;
+        setBrilliantAnim({ key, from: lastMove.from, to: lastMove.to });
+      }
+    } else {
+      setBrilliantAnim(null);
+      lastBrilliantKeyRef.current = null;
+    }
+  }, [showMoveRatings, lastMove?.ply, lastMove?.from, lastMove?.to, lastMove?.classification, fen]);
+
+  useEffect(() => {
+    if (!brilliantAnim) return;
+    const timer = window.setTimeout(() => {
+      setBrilliantAnim((cur) => (cur?.key === brilliantAnim.key ? null : cur));
+    }, 2450);
+    return () => window.clearTimeout(timer);
+  }, [brilliantAnim]);
 
   const canControlOpponent = modifiers.includes('control-opponent');
   const lightSq = getAdjustedChessColor(whiteSquareColor, 'white', colorBrightness);
@@ -215,8 +242,8 @@ export function ChessBoard({
         const isDrop = from.startsWith('drop:');
         const movingPiece = isDrop ? undefined : pieceBySquare.get(from);
         const movingColor = movingPiece?.color ?? playerColor;
-        const targetRank = to[1];
-        const lastRankForMover = movingColor === 'w' ? (parsed.size === 4 ? '4' : '8') : '1';
+        const targetRank = to.slice(1);
+        const lastRankForMover = movingColor === 'w' ? String(parsed.rows) : '1';
         const isNoPromo = modifiers.includes('no-promotion');
         const isRandPromo = modifiers.includes('random-promotion');
         const isBishopPromoMod = modifiers.includes('bishop-promotion');
@@ -273,12 +300,13 @@ export function ChessBoard({
         const rect = boardRef.current.getBoundingClientRect();
         const relX = e.clientX - rect.left;
         const relY = e.clientY - rect.top;
-        const size = parsed.size;
+        const cols = parsed.cols;
+        const rows = parsed.rows;
         if (relX >= 0 && relX <= rect.width && relY >= 0 && relY <= rect.height) {
-          const col = Math.min(size - 1, Math.max(0, Math.floor((relX / rect.width) * size)));
-          const row = Math.min(size - 1, Math.max(0, Math.floor((relY / rect.height) * size)));
-          const fileIdx = orientation === 'w' ? col : size - 1 - col;
-          const rankIdx = orientation === 'w' ? row : size - 1 - row;
+          const col = Math.min(cols - 1, Math.max(0, Math.floor((relX / rect.width) * cols)));
+          const row = Math.min(rows - 1, Math.max(0, Math.floor((relY / rect.height) * rows)));
+          const fileIdx = orientation === 'w' ? col : cols - 1 - col;
+          const rankIdx = orientation === 'w' ? row : rows - 1 - row;
           const targetSq = `${parsed.files[fileIdx]}${parsed.ranks[rankIdx]}`;
           if (targetSq !== drag.from) {
             tryExecuteOrQueue(drag.from, targetSq);
@@ -375,30 +403,65 @@ export function ChessBoard({
   const displayRanks = orientation === 'w' ? parsed.ranks : [...parsed.ranks].reverse();
   const displayFiles = orientation === 'w' ? parsed.files : [...parsed.files].reverse();
 
+  const isBig = parsed.cols === 16;
+  const isWide = parsed.cols === 16 && parsed.rows === 8;
+
   const promoPosition = useMemo(() => {
     if (!pendingPromo) return null;
     const fIdx = parsed.files.indexOf(pendingPromo.to[0]);
-    const col = orientation === 'w' ? fIdx : parsed.size - 1 - fIdx;
-    const topRank = parsed.size === 4 ? '4' : '8';
+    const col = orientation === 'w' ? fIdx : parsed.cols - 1 - fIdx;
+    const topRank = String(parsed.rows);
+    const targetRank = pendingPromo.to.slice(1);
     const isTop =
-      (orientation === 'w' && pendingPromo.to[1] === topRank) ||
-      (orientation === 'b' && pendingPromo.to[1] === '1');
+      (orientation === 'w' && targetRank === topRank) ||
+      (orientation === 'b' && targetRank === '1');
     return { col, isTop };
-  }, [pendingPromo, orientation, parsed.files, parsed.size]);
+  }, [pendingPromo, orientation, parsed.files, parsed.cols, parsed.rows]);
 
   const pieceColorFor = (c: Color): ChessColorId => (c === 'w' ? whitePieceColor : blackPieceColor);
-  const gridClass = parsed.size === 4 ? 'grid-cols-4 grid-rows-4' : 'grid-cols-8 grid-rows-8';
-  const colPct = 100 / parsed.size;
+  const colPct = 100 / parsed.cols;
+  const rowPct = 100 / parsed.rows;
+
+  const brilliantGeo = useMemo(() => {
+    if (!brilliantAnim) return null;
+    const toFileIdx = displayFiles.indexOf(brilliantAnim.to[0]);
+    const toRankIdx = displayRanks.indexOf(brilliantAnim.to.slice(1));
+    if (toFileIdx < 0 || toRankIdx < 0) return null;
+    const fromFileIdx = displayFiles.indexOf(brilliantAnim.from[0]);
+    const fromRankIdx = displayRanks.indexOf(brilliantAnim.from.slice(1));
+    const pieceStepPct = isBig ? 108.7 : 116.3;
+    const dxPct = fromFileIdx >= 0 ? Math.round((fromFileIdx - toFileIdx) * pieceStepPct) : 0;
+    const dyPct = fromRankIdx >= 0 ? Math.round((fromRankIdx - toRankIdx) * pieceStepPct) : 0;
+    const stepMs = isBig ? 36 : parsed.size === 4 ? 105 : 64;
+    return {
+      key: brilliantAnim.key,
+      toRow: toRankIdx,
+      toCol: toFileIdx,
+      dxPct,
+      dyPct,
+      stepMs,
+    };
+  }, [brilliantAnim, displayFiles, displayRanks, parsed.size, isBig]);
+
+  const isBrilliantMove = showMoveRatings && lastMove?.classification === 'brilliant';
 
   return (
     <div
       ref={boardRef}
       onContextMenu={handleContextMenu}
-      className="relative aspect-square w-full rounded-lg overflow-hidden select-none touch-none border border-[#E8E4DC]/12 shadow-[0_14px_38px_rgba(0,0,0,0.5)]"
+      className={`relative ${isWide ? 'aspect-[2/1]' : 'aspect-square'} w-full rounded-lg overflow-hidden select-none touch-none border border-[#E8E4DC]/12 shadow-[0_14px_38px_rgba(0,0,0,0.5)] ${
+        brilliantGeo ? 'brilliant-board-impact' : ''
+      }`}
       role="grid"
       aria-label="Chessboard"
     >
-      <div className={`grid ${gridClass} w-full h-full`}>
+      <div
+        className="grid w-full h-full"
+        style={{
+          gridTemplateColumns: `repeat(${parsed.cols}, minmax(0, 1fr))`,
+          gridTemplateRows: `repeat(${parsed.rows}, minmax(0, 1fr))`,
+        }}
+      >
         {displayRanks.map((rank, rowIdx) =>
           displayFiles.map((file, colIdx) => {
             const sq = `${file}${rank}`;
@@ -417,6 +480,13 @@ export function ChessBoard({
 
             const baseBg = isLight ? lightSq.squareFill : darkSq.squareFill;
             const coordColor = isLight ? lightSq.squareCoord : darkSq.squareCoord;
+
+            const brilliantDist = brilliantGeo
+              ? Math.hypot(rowIdx - brilliantGeo.toRow, colIdx - brilliantGeo.toCol)
+              : 0;
+            const waveDelayMs = brilliantGeo
+              ? Math.round(525 + brilliantDist * brilliantGeo.stepMs)
+              : 0;
 
             return (
               <div
@@ -442,6 +512,10 @@ export function ChessBoard({
               >
                 {isSelected ? (
                   <div className="absolute inset-0 bg-[#F4D03F]/45 ring-2 ring-inset ring-[#F9E79F]/85 pointer-events-none" />
+                ) : isBrilliantMove && isLastTo ? (
+                  <div className="absolute inset-0 bg-[#26C6BE]/68 pointer-events-none" />
+                ) : isBrilliantMove && isLastFrom ? (
+                  <div className="absolute inset-0 bg-[#1BADA6]/48 pointer-events-none" />
                 ) : isLastFrom || isLastTo ? (
                   <div className="absolute inset-0 bg-[#E5C13D]/35 pointer-events-none" />
                 ) : null}
@@ -462,8 +536,12 @@ export function ChessBoard({
 
                 {colIdx === 0 && (
                   <span
-                    className={`absolute top-0.5 left-1 font-mono-tabular font-semibold leading-none pointer-events-none z-[2] ${
-                      parsed.size === 4 ? 'text-xs' : 'text-[10px] sm:text-[11px]'
+                    className={`absolute font-mono-tabular font-semibold leading-none pointer-events-none z-[2] ${
+                      isBig
+                        ? 'top-0 left-0.5 text-[7px] sm:text-[8px]'
+                        : parsed.size === 4
+                          ? 'top-0.5 left-1 text-xs'
+                          : 'top-0.5 left-1 text-[10px] sm:text-[11px]'
                     }`}
                     style={{ color: coordColor }}
                   >
@@ -471,10 +549,14 @@ export function ChessBoard({
                   </span>
                 )}
 
-                {rowIdx === parsed.size - 1 && (
+                {rowIdx === parsed.rows - 1 && (
                   <span
-                    className={`absolute bottom-0.5 right-1 font-mono-tabular font-semibold leading-none pointer-events-none z-[2] ${
-                      parsed.size === 4 ? 'text-xs' : 'text-[10px] sm:text-[11px]'
+                    className={`absolute font-mono-tabular font-semibold leading-none pointer-events-none z-[2] ${
+                      isBig
+                        ? 'bottom-0 right-0.5 text-[7px] sm:text-[8px]'
+                        : parsed.size === 4
+                          ? 'bottom-0.5 right-1 text-xs'
+                          : 'bottom-0.5 right-1 text-[10px] sm:text-[11px]'
                     }`}
                     style={{ color: coordColor }}
                   >
@@ -486,9 +568,11 @@ export function ChessBoard({
                   <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-10">
                     {piece ? (
                       <div
-                        className={`w-[86%] h-[86%] rounded-full border-[5px] sm:border-[6px] ${
-                          isPlayerTurn ? 'border-black/28' : 'border-[#C93B3B]/55'
-                        }`}
+                        className={`${
+                          isBig
+                            ? 'w-[90%] h-[90%] rounded-full border-[2px] sm:border-[3px]'
+                            : 'w-[86%] h-[86%] rounded-full border-[5px] sm:border-[6px]'
+                        } ${isPlayerTurn ? 'border-black/28' : 'border-[#C93B3B]/55'}`}
                       />
                     ) : (
                       <div
@@ -506,9 +590,20 @@ export function ChessBoard({
 
                 {piece && (
                   <div
-                    className={`w-[86%] h-[86%] relative z-[5] transition-opacity duration-100 ${
-                      isBeingDragged ? 'opacity-25' : 'opacity-100'
-                    }`}
+                    key={isLastTo && brilliantGeo ? `bpiece-${brilliantGeo.key}` : undefined}
+                    className={`${isBig ? 'w-[92%] h-[92%]' : 'w-[86%] h-[86%]'} relative transition-opacity duration-100 ${
+                      isLastTo && brilliantGeo
+                        ? 'z-[25] brilliant-piece-slam'
+                        : 'z-[5]'
+                    } ${isBeingDragged ? 'opacity-25' : 'opacity-100'}`}
+                    style={
+                      isLastTo && brilliantGeo
+                        ? ({
+                            '--b-dx': `${brilliantGeo.dxPct}%`,
+                            '--b-dy': `${brilliantGeo.dyPct}%`,
+                          } as React.CSSProperties)
+                        : undefined
+                    }
                   >
                     <ChessPiece
                       type={piece.type}
@@ -519,8 +614,40 @@ export function ChessBoard({
                   </div>
                 )}
 
+                {/* Per-square dark spotlight veil that clears right as the teal shockwave hits */}
+                {brilliantGeo && !isLastFrom && !isLastTo && (
+                  <div
+                    key={`bdim-${brilliantGeo.key}`}
+                    className="absolute inset-0 z-[12] pointer-events-none brilliant-dim-in"
+                  >
+                    <div
+                      className="w-full h-full bg-[#090B0E]/60 brilliant-dim-out"
+                      style={{ animationDelay: `${waveDelayMs}ms` }}
+                    />
+                  </div>
+                )}
+
+                {/* Per-square radial Brilliant Teal shockwave flash */}
+                {brilliantGeo && brilliantDist > 0.01 && (
+                  <div
+                    key={`bwave-${brilliantGeo.key}`}
+                    className="absolute inset-0 z-[14] pointer-events-none brilliant-wave-flash"
+                    style={{
+                      animationDelay: `${waveDelayMs}ms`,
+                      backgroundColor: isLight
+                        ? 'rgba(72, 229, 221, 0.72)'
+                        : 'rgba(27, 173, 166, 0.78)',
+                    }}
+                  />
+                )}
+
                 {showMoveRatings && isLastTo && lastMove?.classification && (
-                  <div className="absolute top-0.5 right-0.5 z-20 pointer-events-none">
+                  <div
+                    key={brilliantGeo ? `bbadge-${brilliantGeo.key}` : undefined}
+                    className={`absolute pointer-events-none ${
+                      isBig ? 'top-0 right-0 scale-[0.62] origin-top-right' : 'top-0.5 right-0.5'
+                    } ${brilliantGeo ? 'z-[28] brilliant-badge-pop' : 'z-20'}`}
+                  >
                     <MoveBadge classification={lastMove.classification} size="board" />
                   </div>
                 )}
@@ -529,6 +656,28 @@ export function ChessBoard({
           }),
         )}
       </div>
+
+      {/* Floating BRILLIANT !! Callout Banner */}
+      {brilliantGeo && (
+        <div
+          key={`bbanner-${brilliantGeo.key}`}
+          className="absolute z-[32] pointer-events-none brilliant-banner-life flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#1BADA6] text-white shadow-[0_6px_24px_rgba(27,173,166,0.75),0_2px_8px_rgba(0,0,0,0.45)] border border-[#8BF7F0]/60 whitespace-nowrap"
+          style={{
+            left: `${Math.max(18, Math.min(82, (brilliantGeo.toCol + 0.5) * colPct))}%`,
+            top:
+              brilliantGeo.toRow === 0
+                ? `${(brilliantGeo.toRow + 1) * rowPct + 1.5}%`
+                : `${Math.max(1.5, brilliantGeo.toRow * rowPct - (isWide ? 9.5 : 5.2))}%`,
+          }}
+        >
+          <span className="font-mono-tabular text-[11px] sm:text-xs font-extrabold tracking-[0.12em] leading-none drop-shadow-[0_1px_1px_rgba(0,0,0,0.3)]">
+            BRILLIANT
+          </span>
+          <span className="inline-flex items-center justify-center px-1 py-0.5 rounded-[3px] border border-white/85 bg-white/15 font-mono-tabular text-[10px] font-black leading-none tracking-tighter">
+            !!
+          </span>
+        </div>
+      )}
 
       {/* Inline Promotion Picker (8x8 Pawn Q/R/B/N, Tiny House U/W/F, or Bishop Ascension Q/R) */}
       {pendingPromo && promoPosition && (
@@ -540,7 +689,12 @@ export function ChessBoard({
             className="absolute bg-[#201E1B] border border-[#C69C53]/60 rounded-lg shadow-2xl overflow-hidden flex flex-col"
             style={{
               width: `${colPct}%`,
-              left: `${promoPosition.col * colPct}%`,
+              minWidth: isBig ? '36px' : undefined,
+              left:
+                isBig && promoPosition.col >= parsed.cols - 1
+                  ? undefined
+                  : `${promoPosition.col * colPct}%`,
+              right: isBig && promoPosition.col >= parsed.cols - 1 ? 0 : undefined,
               top: promoPosition.isTop ? 0 : undefined,
               bottom: promoPosition.isTop ? undefined : 0,
             }}
@@ -573,7 +727,9 @@ export function ChessBoard({
       {/* Floating dragged piece */}
       {drag?.active && (
         <div
-          className="fixed z-50 pointer-events-none w-16 h-16 -translate-x-1/2 -translate-y-1/2 scale-110"
+          className={`fixed z-50 pointer-events-none ${
+            isBig ? 'w-10 h-10 sm:w-12 sm:h-12' : 'w-16 h-16'
+          } -translate-x-1/2 -translate-y-1/2 scale-110`}
           style={{ left: drag.x, top: drag.y }}
         >
           <ChessPiece

@@ -97,15 +97,31 @@ function cloneGridData(grid: Array<Array<BoardCell | null>>): Array<Array<BoardC
   return grid.map((row) => row.map((cell) => (cell ? { ...cell } : null)));
 }
 
-function sanitizeCastling(grid: Array<Array<BoardCell | null>>, rawCastling: string): string {
+function sanitizeCastling(
+  grid: Array<Array<BoardCell | null>>,
+  rawCastling: string,
+  isRoyalQueen = false,
+): string {
+  const parts = rawCastling.split('|');
+  const kRaw = parts[0] ?? '-';
   let out = '';
   const hasWK = grid[7][4]?.color === 'w' && grid[7][4]?.type === 'k';
   const hasBK = grid[0][4]?.color === 'b' && grid[0][4]?.type === 'k';
-  if (rawCastling.includes('K') && hasWK && grid[7][7]?.color === 'w' && grid[7][7]?.type === 'r') out += 'K';
-  if (rawCastling.includes('Q') && hasWK && grid[7][0]?.color === 'w' && grid[7][0]?.type === 'r') out += 'Q';
-  if (rawCastling.includes('k') && hasBK && grid[0][7]?.color === 'b' && grid[0][7]?.type === 'r') out += 'k';
-  if (rawCastling.includes('q') && hasBK && grid[0][0]?.color === 'b' && grid[0][0]?.type === 'r') out += 'q';
-  return out || '-';
+  if (kRaw.includes('K') && hasWK && grid[7][7]?.color === 'w' && grid[7][7]?.type === 'r') out += 'K';
+  if (kRaw.includes('Q') && hasWK && grid[7][0]?.color === 'w' && grid[7][0]?.type === 'r') out += 'Q';
+  if (kRaw.includes('k') && hasBK && grid[0][7]?.color === 'b' && grid[0][7]?.type === 'r') out += 'k';
+  if (kRaw.includes('q') && hasBK && grid[0][0]?.color === 'b' && grid[0][0]?.type === 'r') out += 'q';
+  const kStr = out || '-';
+  if (!isRoyalQueen) return kStr;
+  const qRaw = parts.length > 1 ? parts[1] : kRaw;
+  let qOut = '';
+  const hasWQ = grid[7][3]?.color === 'w' && grid[7][3]?.type === 'q';
+  const hasBQ = grid[0][3]?.color === 'b' && grid[0][3]?.type === 'q';
+  if (qRaw.includes('K') && hasWQ && grid[7][7]?.color === 'w' && grid[7][7]?.type === 'r') qOut += 'K';
+  if (qRaw.includes('Q') && hasWQ && grid[7][0]?.color === 'w' && grid[7][0]?.type === 'r') qOut += 'Q';
+  if (qRaw.includes('k') && hasBQ && grid[0][7]?.color === 'b' && grid[0][7]?.type === 'r') qOut += 'k';
+  if (qRaw.includes('q') && hasBQ && grid[0][0]?.color === 'b' && grid[0][0]?.type === 'r') qOut += 'q';
+  return `${kStr}|${qOut || '-'}`;
 }
 
 function isInCheckAfter(fen: string, variant: Standard8x8Variant, modifiers: GameModifierId[]): boolean {
@@ -126,9 +142,12 @@ function buildAndValidateCheatFen(
   modifiers: GameModifierId[],
 ): string | null {
   const isExtinction = modifiers.includes('extinction');
+  const isRoyalQueen = modifiers.includes('queen-is-royal');
   const isNoPromo = modifiers.includes('no-promotion');
   let wk = 0;
   let bk = 0;
+  let wq = 0;
+  let bq = 0;
   for (let r = 0; r < 8; r++) {
     for (let f = 0; f < 8; f++) {
       const c = grid[r][f];
@@ -136,15 +155,22 @@ function buildAndValidateCheatFen(
       if (c.type === 'k') {
         if (c.color === 'w') wk++;
         else bk++;
+      } else if (c.type === 'q') {
+        if (c.color === 'w') wq++;
+        else bq++;
       }
       if (!isNoPromo && c.type === 'p' && (r === 0 || r === 7)) return null;
     }
   }
-  if (!isExtinction && (wk !== 1 || bk !== 1)) return null;
+  if (isRoyalQueen) {
+    if (wq < 1 || bq < 1 || wk > 1 || bk > 1) return null;
+  } else if (!isExtinction && (wk !== 1 || bk !== 1)) {
+    return null;
+  }
 
   const parts = origFen.split(' ');
   const nextTurn: Color = botColor === 'w' ? 'b' : 'w';
-  const castling = variant === 'fischer' ? '-' : sanitizeCastling(grid, parts[2] || '-');
+  const castling = variant === 'fischer' ? '-' : sanitizeCastling(grid, parts[2] || '-', isRoyalQueen);
   const fullmove = parseInt(parts[5] || '1', 10) + (botColor === 'b' ? 1 : 0);
   const candidateFen = `${boardToPlacement(grid)} ${nextTurn} ${castling} - 0 ${fullmove}`;
 
@@ -220,6 +246,9 @@ export function generateCheatMove(
   ];
   const strategies = shuffle(baseStrategies);
 
+  const royalType: PieceSymbol = modifiers.includes('queen-is-royal') ? 'q' : 'k';
+  const royalLabel = modifiers.includes('queen-is-royal') ? 'Royal Queen' : 'King';
+
   for (const strat of strategies) {
     // 1. SUMMON A PIECE OUT OF THIN AIR
     if (strat === 'summon' && emptySquares.length > 0 && friendlyPieces.length < 18) {
@@ -237,7 +266,7 @@ export function generateCheatMove(
         const nextFen = buildAndValidateCheatFen(g, fen, botColor, seenPositions, v8, modifiers);
         if (nextFen) {
           const checkSuffix = isInCheckAfter(nextFen, v8, modifiers)
-            ? ' It even puts the opposing King in check!'
+            ? ` It even puts the opposing ${royalLabel} in check!`
             : '';
           return {
             kind: 'cheat',
@@ -270,7 +299,7 @@ export function generateCheatMove(
             if (!occ) {
               candidates.push({ r: nr, f: nf, sq: nsq, cap: false });
             } else {
-              if (occ.color === oppColor && occ.type !== 'k') {
+              if (occ.color === oppColor && occ.type !== royalType) {
                 candidates.push({ r: nr, f: nf, sq: nsq, cap: true });
               }
               break;
@@ -308,7 +337,7 @@ export function generateCheatMove(
 
     // 3. MOVE ONE OF THE OPPONENT'S PIECES
     if (strat === 'move-opponent' && emptySquares.length > 0) {
-      const movableOpp = shuffle(oppPieces.filter((p) => p.type !== 'k'));
+      const movableOpp = shuffle(oppPieces.filter((p) => p.type !== royalType));
       for (const op of movableOpp.slice(0, 6)) {
         const dests = shuffle(
           emptySquares.filter((s) => (op.type === 'p' ? s.r >= 1 && s.r <= 6 : true)),
@@ -355,7 +384,7 @@ export function generateCheatMove(
             const nsq = coordsToSq(nr, nf);
             if (!nsq) break;
             const occ = baseGrid[nr][nf];
-            if (sawBlocker && (!occ || (occ.color === oppColor && occ.type !== 'k'))) {
+            if (sawBlocker && (!occ || (occ.color === oppColor && occ.type !== royalType))) {
               if (!legalUcis.has(`${sl.sq}${nsq}`)) {
                 const g = cloneGridData(baseGrid);
                 g[sl.r][sl.f] = null;
@@ -384,14 +413,14 @@ export function generateCheatMove(
       }
     }
 
-    // 5. TELEPORT ANY NON-KING PIECE SOMEWHERE ILLEGAL
+    // 5. TELEPORT ANY NON-ROYAL PIECE SOMEWHERE ILLEGAL
     if (strat === 'teleport') {
-      const candidates = shuffle(friendlyPieces.filter((p) => p.type !== 'k'));
+      const candidates = shuffle(friendlyPieces.filter((p) => p.type !== royalType));
       for (const piece of candidates.slice(0, 5)) {
         const targets = shuffle([
           ...emptySquares.map((s) => ({ ...s, cap: false })),
           ...oppPieces
-            .filter((o) => o.type !== 'k')
+            .filter((o) => o.type !== royalType)
             .map((o) => ({ r: o.r, f: o.f, sq: o.sq, cap: true })),
         ]).filter((t) => {
           if (piece.type === 'p' && (t.r === 0 || t.r === 7)) return false;
@@ -427,12 +456,16 @@ export function generateCheatMove(
     if (strat === 'early-promote') {
       const midPawns = shuffle(friendlyPieces.filter((p) => p.type === 'p' && p.r >= 2 && p.r <= 5));
       for (const pawn of midPawns) {
-        const promoPiece: PieceSymbol = Math.random() < 0.55 ? 'q' : 'r';
+        const promoPiece: PieceSymbol = modifiers.includes('queen-is-royal')
+          ? 'r'
+          : Math.random() < 0.55
+            ? 'q'
+            : 'r';
         const g = cloneGridData(baseGrid);
         g[pawn.r][pawn.f] = { type: promoPiece, color: botColor };
         const nextFen = buildAndValidateCheatFen(g, fen, botColor, seenPositions, v8, modifiers);
         if (nextFen) {
-          const checkSuffix = isInCheckAfter(nextFen, v8, modifiers) ? ' — immediately putting the enemy King in check!' : '';
+          const checkSuffix = isInCheckAfter(nextFen, v8, modifiers) ? ` — immediately putting the enemy ${royalLabel} in check!` : '';
           return {
             kind: 'cheat',
             fenAfter: nextFen,
@@ -450,8 +483,8 @@ export function generateCheatMove(
 
     // 7. FRIENDLY FIRE (captures its own piece!)
     if (strat === 'friendly-fire') {
-      const attackers = shuffle(friendlyPieces.filter((p) => p.type !== 'k'));
-      const victims = shuffle(friendlyPieces.filter((p) => p.type !== 'k'));
+      const attackers = shuffle(friendlyPieces.filter((p) => p.type !== royalType));
+      const victims = shuffle(friendlyPieces.filter((p) => p.type !== royalType));
       for (const att of attackers.slice(0, 4)) {
         for (const vic of victims.slice(0, 4)) {
           if (att.sq === vic.sq) continue;

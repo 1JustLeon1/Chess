@@ -7,6 +7,7 @@ import {
   FLAG_CAPTURE,
   FLAG_CASTLE,
   FLAG_EP,
+  FLAG_QCASTLE,
   moveFlags,
   moveFrom,
   movePromo,
@@ -15,6 +16,25 @@ import {
   sqToAlg,
   type Standard8x8Variant,
 } from './fastEngine';
+import { isBigBoardVariant } from '../data/variants';
+import {
+  BIG_EMPTY,
+  BIG_FILES,
+  BIG_FLAG_ADJ_CASTLE,
+  BIG_FLAG_CAPTURE,
+  BIG_FLAG_CASTLE,
+  BIG_FLAG_EP,
+  BIG_FLAG_QCASTLE,
+  BIG_RANKS_16,
+  BIG_RANKS_8,
+  BigBoardEngine,
+  bigMoveFlags,
+  bigMoveFrom,
+  bigMovePromo,
+  bigMoveTo,
+  bigMoveToUci,
+  bigSqToAlg,
+} from './bigBoardEngine';
 import {
   TH_EMPTY,
   TH_FILES,
@@ -55,7 +75,9 @@ export interface BoardCellView {
 }
 
 export interface ParsedVariantBoard {
-  size: 4 | 8;
+  size: 4 | 8 | 16;
+  cols: number;
+  rows: number;
   files: readonly string[];
   ranks: readonly string[];
   grid: Array<Array<BoardCellView | null>>;
@@ -97,6 +119,7 @@ export interface AppliedVariantMove {
 // Reusable scratch engine instances for synchronous UI queries (fast, zero allocations)
 const ui8Engine = new FastChessEngine();
 const uiThEngine = new TinyhouseEngine();
+const uiBigEngine = new BigBoardEngine();
 
 export function simplifyVariantFen(fen: string, variant: ChessVariant): string {
   const parts = fen.trim().split(/\s+/);
@@ -156,6 +179,8 @@ export function parseVariantBoard(
 
     return {
       size: 4,
+      cols: 4,
+      rows: 4,
       files: TH_FILES,
       ranks: TH_RANKS,
       grid,
@@ -164,6 +189,54 @@ export function parseVariantBoard(
       checkedKingSquare,
       attackedRoyalSquares: checkedKingSquare ? [checkedKingSquare] : [],
       pockets: { w: wPocket, b: bPocket },
+    };
+  }
+
+  if (isBigBoardVariant(variant)) {
+    uiBigEngine.loadFen(fen, variant, undefined, modifiers);
+    const rows = uiBigEngine.rows;
+    const ranks = rows === 16 ? BIG_RANKS_16 : BIG_RANKS_8;
+    const grid: Array<Array<BoardCellView | null>> = [];
+    for (let r = 0; r < rows; r++) {
+      const row: Array<BoardCellView | null> = [];
+      for (let f = 0; f < 16; f++) {
+        const p = uiBigEngine.board[(r << 4) | f];
+        if (p === BIG_EMPTY) {
+          row.push(null);
+        } else {
+          row.push({
+            type: PIECE_8_MAP[Math.abs(p)],
+            color: p > 0 ? 'w' : 'b',
+            square: `${BIG_FILES[f]}${ranks[r]}`,
+          });
+        }
+      }
+      grid.push(row);
+    }
+
+    const turn: Color = uiBigEngine.turn === 1 ? 'w' : 'b';
+    const attackedRoyals = uiBigEngine
+      .getAttackedRoyalSquares(uiBigEngine.turn)
+      .map((sq) => bigSqToAlg(sq, rows));
+    const inCheck = attackedRoyals.length > 0;
+    const kSq = uiBigEngine.turn === 1 ? uiBigEngine.wkSq : uiBigEngine.bkSq;
+    const checkedKingSquare =
+      !uiBigEngine.isNoCheckMode() && !uiBigEngine.modQueenIsRoyal && kSq >= 0 && uiBigEngine.isKingAttacked(uiBigEngine.turn)
+        ? bigSqToAlg(kSq, rows)
+        : attackedRoyals[0] ?? null;
+
+    return {
+      size: 16,
+      cols: 16,
+      rows,
+      files: BIG_FILES,
+      ranks,
+      grid,
+      turn,
+      inCheck,
+      checkedKingSquare,
+      attackedRoyalSquares: attackedRoyals,
+      pockets: { w: [], b: [] },
     };
   }
 
@@ -191,12 +264,14 @@ export function parseVariantBoard(
   const inCheck = attackedRoyals.length > 0;
   const kSq = ui8Engine.turn === 1 ? ui8Engine.wkSq : ui8Engine.bkSq;
   const checkedKingSquare =
-    !ui8Engine.isNoCheckMode() && kSq >= 0 && ui8Engine.isKingAttacked(ui8Engine.turn)
+    !ui8Engine.isNoCheckMode() && !modifiers.includes('queen-is-royal') && kSq >= 0 && ui8Engine.isKingAttacked(ui8Engine.turn)
       ? sqToAlg(kSq)
       : attackedRoyals[0] ?? null;
 
   return {
     size: 8,
+    cols: 8,
+    rows: 8,
     files: FILES_8,
     ranks: RANKS_8,
     grid,
@@ -247,6 +322,52 @@ export function getVariantLegalMoves(
     });
   }
 
+  if (isBigBoardVariant(variant)) {
+    uiBigEngine.loadFen(fen, variant, undefined, modifiers, subMovesLeft);
+    const activeTurn = uiBigEngine.turn;
+    const rows = uiBigEngine.rows;
+    const moves = uiBigEngine.generateLegalMoves();
+    return moves.map((m) => {
+      const fromSq = bigMoveFrom(m);
+      const toSq = bigMoveTo(m);
+      const flags = bigMoveFlags(m);
+      const promo = bigMovePromo(m);
+      const isAdjCastle = (flags & BIG_FLAG_ADJ_CASTLE) !== 0;
+      const isQCastle = (flags & BIG_FLAG_QCASTLE) !== 0;
+      const isCastle = (flags & BIG_FLAG_CASTLE) !== 0;
+      const isEp = (flags & BIG_FLAG_EP) !== 0;
+      const isCap = (flags & BIG_FLAG_CAPTURE) !== 0;
+
+      const rawPiece = uiBigEngine.board[fromSq];
+      const movedOpponentPiece = rawPiece !== BIG_EMPTY && (rawPiece > 0 ? 1 : -1) !== activeTurn;
+      const absPiece = Math.abs(rawPiece);
+      const piece = PIECE_8_MAP[absPiece];
+      const captured =
+        isCastle || isQCastle || isAdjCastle
+          ? undefined
+          : isEp
+            ? 'p'
+            : isCap && uiBigEngine.board[toSq] !== BIG_EMPTY
+              ? PIECE_8_MAP[Math.abs(uiBigEngine.board[toSq])]
+              : undefined;
+
+      return {
+        uci: bigMoveToUci(m, rows),
+        from: bigSqToAlg(fromSq, rows),
+        to: bigSqToAlg(toSq, rows),
+        san: uiBigEngine.moveToSan(m),
+        piece,
+        captured,
+        promotion: promo ? PIECE_8_MAP[promo] : undefined,
+        isCastle: isCastle || isQCastle || isAdjCastle,
+        isAdjCastle,
+        movedOpponentPiece,
+        isRandomPromo: isRandPromo && absPiece === 1 && promo > 0,
+        isBishopPromo: absPiece === 3 && promo > 0,
+      };
+    });
+  }
+
   const v8 = variant as Standard8x8Variant;
   ui8Engine.loadFen(fen, undefined, v8, modifiers, subMovesLeft);
   const activeTurn = ui8Engine.turn;
@@ -257,6 +378,7 @@ export function getVariantLegalMoves(
     const flags = moveFlags(m);
     const promo = movePromo(m);
     const isAdjCastle = (flags & FLAG_ADJ_CASTLE) !== 0;
+    const isQCastle = (flags & FLAG_QCASTLE) !== 0;
     const isCastle = (flags & FLAG_CASTLE) !== 0;
     const isEp = (flags & FLAG_EP) !== 0;
     const isCap = (flags & FLAG_CAPTURE) !== 0;
@@ -266,7 +388,7 @@ export function getVariantLegalMoves(
     const absPiece = Math.abs(rawPiece);
     const piece = PIECE_8_MAP[absPiece];
     const captured =
-      isCastle || isAdjCastle
+      isCastle || isQCastle || isAdjCastle
         ? undefined
         : isEp
           ? 'p'
@@ -297,7 +419,7 @@ export function getVariantLegalMoves(
       piece,
       captured,
       promotion: promo ? PIECE_8_MAP[promo] : undefined,
-      isCastle: isCastle || isAdjCastle,
+      isCastle: isCastle || isQCastle || isAdjCastle,
       isAdjCastle,
       movedOpponentPiece,
       isRandomPromo: isRandPromo && absPiece === 1 && promo > 0,
@@ -391,6 +513,102 @@ export function applyVariantMoveByUci(
     };
   }
 
+  if (isBigBoardVariant(variant)) {
+    uiBigEngine.loadFen(fen, variant, undefined, modifiers, subMovesLeft);
+    const moverSide = uiBigEngine.turn;
+    const moverColor: Color = moverSide === 1 ? 'w' : 'b';
+    const rows = uiBigEngine.rows;
+    const legal = uiBigEngine.generateLegalMoves();
+    const matched = legal.find((m) => bigMoveToUci(m, rows) === uci);
+    if (matched === undefined) return null;
+
+    const fromSq = bigMoveFrom(matched);
+    const toSq = bigMoveTo(matched);
+    const flags = bigMoveFlags(matched);
+    let promo = bigMovePromo(matched);
+    const isAdjCastle = (flags & BIG_FLAG_ADJ_CASTLE) !== 0;
+    const isQCastle = (flags & BIG_FLAG_QCASTLE) !== 0;
+    const isCastle = (flags & BIG_FLAG_CASTLE) !== 0;
+    const isEp = (flags & BIG_FLAG_EP) !== 0;
+    const isCap = (flags & BIG_FLAG_CAPTURE) !== 0;
+
+    const rawPiece = uiBigEngine.board[fromSq];
+    const movedOpponentPiece = rawPiece !== BIG_EMPTY && (rawPiece > 0 ? 1 : -1) !== moverSide;
+    const pieceSide = rawPiece > 0 ? 1 : -1;
+    const absPiece = Math.abs(rawPiece);
+    const piece = PIECE_8_MAP[absPiece];
+    const captured =
+      isCastle || isQCastle || isAdjCastle
+        ? undefined
+        : isEp
+          ? 'p'
+          : isCap && uiBigEngine.board[toSq] !== BIG_EMPTY
+            ? PIECE_8_MAP[Math.abs(uiBigEngine.board[toSq])]
+            : undefined;
+    let san = uiBigEngine.moveToSan(matched);
+
+    let visualTo = bigSqToAlg(toSq, rows);
+    if (isQCastle) {
+      const isKs = (toSq & 15) > (fromSq & 15);
+      const homeRow = pieceSide === 1 ? rows - 1 : 0;
+      visualTo = bigSqToAlg((homeRow << 4) | (isKs ? 10 : 4), rows);
+    }
+
+    if (!uiBigEngine.makeMove(matched)) return null;
+
+    // Handle Random Promotion roll on big boards
+    let randomPromotedTo: AnyPieceSymbol | undefined;
+    if (isRandPromo && absPiece === 1 && promo > 0) {
+      const pool = [5, 4, 3, 2].sort(() => Math.random() - 0.5);
+      for (const candidate of pool) {
+        uiBigEngine.board[toSq] = pieceSide === 1 ? candidate : -candidate;
+        if (uiBigEngine.isNoCheckMode() || !uiBigEngine.isRoyalInCheck(moverSide)) {
+          promo = candidate;
+          randomPromotedTo = PIECE_8_MAP[candidate];
+          break;
+        }
+      }
+      if (randomPromotedTo) {
+        san = san.replace(/=[NBRQ]/, `=${PROMO_CHAR_UPPER[promo]}`);
+      }
+    }
+
+    let fenAfter = uiBigEngine.toFen();
+    const nextSubMovesLeft = uiBigEngine.subMovesLeft;
+    let coinFlipExtraTurn = false;
+
+    if (isCoinFlip && !evaluateVariantGameOver(fenAfter, variant, undefined, modifiers)) {
+      if (Math.random() < 0.5) {
+        fenAfter = setFenTurn(fenAfter, moverColor);
+        coinFlipExtraTurn = true;
+      }
+    }
+
+    const inCheckAfter = parseVariantBoard(fenAfter, variant, modifiers).inCheck;
+
+    return {
+      fenAfter,
+      inCheckAfter,
+      nextSubMovesLeft,
+      coinFlipExtraTurn,
+      randomPromotedTo,
+      move: {
+        uci: bigMoveToUci(matched, rows),
+        from: bigSqToAlg(fromSq, rows),
+        to: visualTo,
+        san,
+        piece,
+        captured,
+        promotion: promo ? PIECE_8_MAP[promo] : undefined,
+        isCastle: isCastle || isQCastle || isAdjCastle,
+        isAdjCastle,
+        movedOpponentPiece,
+        isRandomPromo: isRandPromo && absPiece === 1 && promo > 0,
+        isBishopPromo: absPiece === 3 && promo > 0,
+      },
+    };
+  }
+
   const v8 = variant as Standard8x8Variant;
   ui8Engine.loadFen(fen, undefined, v8, modifiers, subMovesLeft);
   const moverSide = ui8Engine.turn;
@@ -404,6 +622,7 @@ export function applyVariantMoveByUci(
   const flags = moveFlags(matched);
   let promo = movePromo(matched);
   const isAdjCastle = (flags & FLAG_ADJ_CASTLE) !== 0;
+  const isQCastle = (flags & FLAG_QCASTLE) !== 0;
   const isCastle = (flags & FLAG_CASTLE) !== 0;
   const isEp = (flags & FLAG_EP) !== 0;
   const isCap = (flags & FLAG_CAPTURE) !== 0;
@@ -414,7 +633,7 @@ export function applyVariantMoveByUci(
   const absPiece = Math.abs(rawPiece);
   const piece = PIECE_8_MAP[absPiece];
   const captured =
-    isCastle || isAdjCastle
+    isCastle || isQCastle || isAdjCastle
       ? undefined
       : isEp
         ? 'p'
@@ -428,6 +647,10 @@ export function applyVariantMoveByUci(
     const isKingside = (toSq & 7) > (fromSq & 7);
     const rank = fromSq & 0x70;
     visualTo = sqToAlg(rank | (isKingside ? 6 : 2));
+  } else if (isQCastle) {
+    const isKingside = (toSq & 7) > (fromSq & 7);
+    const rank = fromSq & 0x70;
+    visualTo = sqToAlg(rank | (isKingside ? 5 : 1));
   }
 
   if (!ui8Engine.makeMove(matched)) return null;
@@ -476,7 +699,7 @@ export function applyVariantMoveByUci(
       piece,
       captured,
       promotion: promo ? PIECE_8_MAP[promo] : undefined,
-      isCastle: isCastle || isAdjCastle,
+      isCastle: isCastle || isQCastle || isAdjCastle,
       isAdjCastle,
       movedOpponentPiece,
       isRandomPromo: isRandPromo && absPiece === 1 && promo > 0,
@@ -618,6 +841,145 @@ export function evaluateVariantGameOver(
     return null;
   }
 
+  if (isBigBoardVariant(variant)) {
+    uiBigEngine.loadFen(fen, variant, undefined, modifiers);
+
+    if (hasCaptureKing) {
+      if (uiBigEngine.wkSq === -1) {
+        return {
+          winner: 'b',
+          reason: 'king-captured',
+          headline: 'Black wins — White King captured!',
+          detail: 'The White King was captured directly on the board.',
+        };
+      }
+      if (uiBigEngine.bkSq === -1) {
+        return {
+          winner: 'w',
+          reason: 'king-captured',
+          headline: 'White wins — Black King captured!',
+          detail: 'The Black King was captured directly on the board.',
+        };
+      }
+    }
+
+    if (hasExtinction) {
+      if (uiBigEngine.countPieces(1) === 0) {
+        return {
+          winner: 'b',
+          reason: 'extinction',
+          headline: 'Black wins by Total Extinction!',
+          detail: 'All White pieces have been eliminated from the board.',
+        };
+      }
+      if (uiBigEngine.countPieces(-1) === 0) {
+        return {
+          winner: 'w',
+          reason: 'extinction',
+          headline: 'White wins by Total Extinction!',
+          detail: 'All Black pieces have been eliminated from the board.',
+        };
+      }
+    }
+
+    const legal = uiBigEngine.generateLegalMoves();
+    const sideToMove = uiBigEngine.turn;
+
+    if (legal.length === 0) {
+      if (hasCaptureKing || hasExtinction) {
+        return {
+          winner: 'draw',
+          reason: 'stalemate',
+          headline: 'Draw by stalemate',
+          detail: 'No legal moves remain on the board.',
+        };
+      }
+      const winner: Color = sideToMove === 1 ? 'b' : 'w';
+      if (hasRoyalQueen) {
+        if (uiBigEngine.isRoyalInCheck(sideToMove)) {
+          return {
+            winner,
+            reason: 'queen-trapped',
+            headline:
+              winner === 'w'
+                ? 'White wins — Royal Queen checkmated!'
+                : 'Black wins — Royal Queen checkmated!',
+            detail: `${sideToMove === 1 ? 'White' : 'Black'}'s Royal Queen is under attack with no legal escape.`,
+          };
+        }
+        return {
+          winner: 'draw',
+          reason: 'stalemate',
+          headline: 'Draw by stalemate',
+          detail: 'The side to move has no legal moves and its Royal Queen is not in check.',
+        };
+      }
+      if (uiBigEngine.isKingAttacked(sideToMove)) {
+        return {
+          winner,
+          reason: 'checkmate',
+          headline: winner === 'w' ? 'White wins by checkmate' : 'Black wins by checkmate',
+          detail: 'The king has no legal escape.',
+        };
+      }
+      return {
+        winner: 'draw',
+        reason: 'stalemate',
+        headline: 'Draw by stalemate',
+        detail: 'The side to move has no legal moves and is not in check.',
+      };
+    }
+
+    if (visitedFens && visitedFens.length >= 5) {
+      const curKey = simplifyVariantFen(fen, variant);
+      let hits = 0;
+      for (const f of visitedFens) {
+        if (simplifyVariantFen(f, variant) === curKey) hits++;
+      }
+      if (hits >= 3) {
+        return {
+          winner: 'draw',
+          reason: 'repetition',
+          headline: 'Draw by repetition',
+          detail: 'The exact same position occurred three times.',
+        };
+      }
+    }
+
+    if (!hasCaptureKing && !hasExtinction) {
+      let nonKings = 0;
+      let minorsOnly = true;
+      let hasBishop = false;
+      const total = uiBigEngine.rows << 4;
+      for (let sq = 0; sq < total; sq++) {
+        const absP = Math.abs(uiBigEngine.board[sq]);
+        if (absP === 0 || absP === 6) continue;
+        nonKings++;
+        if (absP === 3) hasBishop = true;
+        if (absP !== 2 && absP !== 3) minorsOnly = false;
+      }
+      if (nonKings === 0 || (nonKings === 1 && minorsOnly && !(hasBishop && hasBishopPromo))) {
+        return {
+          winner: 'draw',
+          reason: 'insufficient',
+          headline: 'Draw by insufficient material',
+          detail: 'Neither side has enough material to force checkmate.',
+        };
+      }
+    }
+
+    if (uiBigEngine.halfmove >= 100) {
+      return {
+        winner: 'draw',
+        reason: 'fifty-move',
+        headline: 'Draw by 50-move rule',
+        detail: 'Fifty moves played without a pawn move or capture.',
+      };
+    }
+
+    return null;
+  }
+
   ui8Engine.loadFen(fen, undefined, variant as Standard8x8Variant, modifiers);
 
   if (hasCaptureKing) {
@@ -671,20 +1033,31 @@ export function evaluateVariantGameOver(
       };
     }
     const winner: Color = sideToMove === 1 ? 'b' : 'w';
+    if (hasRoyalQueen) {
+      if (ui8Engine.isRoyalQueenAttacked(sideToMove)) {
+        return {
+          winner,
+          reason: 'queen-trapped',
+          headline:
+            winner === 'w'
+              ? 'White wins — Royal Queen checkmated!'
+              : 'Black wins — Royal Queen checkmated!',
+          detail: `${sideToMove === 1 ? 'White' : 'Black'}'s Royal Queen is under attack with no legal escape.`,
+        };
+      }
+      return {
+        winner: 'draw',
+        reason: 'stalemate',
+        headline: 'Draw by stalemate',
+        detail: 'The side to move has no legal moves and its Royal Queen is not in check.',
+      };
+    }
     if (ui8Engine.isKingAttacked(sideToMove)) {
       return {
         winner,
         reason: 'checkmate',
         headline: winner === 'w' ? 'White wins by checkmate' : 'Black wins by checkmate',
         detail: 'The king has no legal escape.',
-      };
-    }
-    if (hasRoyalQueen && ui8Engine.isRoyalQueenAttacked(sideToMove)) {
-      return {
-        winner,
-        reason: 'queen-trapped',
-        headline: winner === 'w' ? 'White wins — Royal Queen trapped!' : 'Black wins — Royal Queen trapped!',
-        detail: `${sideToMove === 1 ? 'White' : 'Black'}'s Royal Queen is under attack with no legal escape.`,
       };
     }
     return {
@@ -792,27 +1165,37 @@ export function computeVariantMaterial(
     };
   }
 
-  const startCounts: Record<Color, Record<string, number>> = {
-    w: { q: 1, r: 2, b: 2, n: 2, p: 8, k: 1 },
-    b: { q: 1, r: 2, b: 2, n: 2, p: 8, k: 1 },
-  };
+  const isBig = isBigBoardVariant(variant);
+  const startCounts: Record<Color, Record<string, number>> = isBig
+    ? {
+        w: { q: 3, r: 4, b: 4, n: 4, p: 16, k: 1 },
+        b: { q: 3, r: 4, b: 4, n: 4, p: 16, k: 1 },
+      }
+    : {
+        w: { q: 1, r: 2, b: 2, n: 2, p: 8, k: 1 },
+        b: { q: 1, r: 2, b: 2, n: 2, p: 8, k: 1 },
+      };
   const current: Record<Color, Record<string, number>> = {
     w: { q: 0, r: 0, b: 0, n: 0, p: 0, k: 0 },
     b: { q: 0, r: 0, b: 0, n: 0, p: 0, k: 0 },
   };
 
+  const isRoyalQueen = modifiers.includes('queen-is-royal');
   let whiteMat = 0;
   let blackMat = 0;
   for (const row of parsed.grid) {
     for (const cell of row) {
       if (!cell) continue;
       current[cell.color][cell.type] = (current[cell.color][cell.type] ?? 0) + 1;
-      if (cell.color === 'w') whiteMat += MAT_VAL_ANY[cell.type];
-      else blackMat += MAT_VAL_ANY[cell.type];
+      const val = isRoyalQueen && cell.type === 'k' ? 1.5 : MAT_VAL_ANY[cell.type];
+      if (cell.color === 'w') whiteMat += val;
+      else blackMat += val;
     }
   }
 
-  const order: AnyPieceSymbol[] = ['q', 'r', 'b', 'n', 'p'];
+  const order: AnyPieceSymbol[] = isRoyalQueen
+    ? ['q', 'r', 'b', 'n', 'k', 'p']
+    : ['q', 'r', 'b', 'n', 'p'];
   const capturedByWhite: AnyPieceSymbol[] = [];
   const capturedByBlack: AnyPieceSymbol[] = [];
 
@@ -826,7 +1209,7 @@ export function computeVariantMaterial(
   return {
     capturedByWhite,
     capturedByBlack,
-    whiteDiff: whiteMat - blackMat,
+    whiteDiff: Math.round((whiteMat - blackMat) * 10) / 10,
     pockets: { w: [], b: [] },
   };
 }
@@ -842,7 +1225,7 @@ export function getVariantPremoveTargets(
   modifiers: GameModifierId[] = [],
 ): string[] {
   const parsed = parseVariantBoard(fen, variant, modifiers);
-  const maxRange = modifiers.includes('max-range-3') ? 3 : parsed.size - 1;
+  const maxRange = modifiers.includes('max-range-3') ? 3 : Math.max(parsed.rows, parsed.cols) - 1;
   const pawnBack = modifiers.includes('pawn-backward');
   const controlOpp = modifiers.includes('control-opponent');
 
@@ -862,8 +1245,8 @@ export function getVariantPremoveTargets(
   let cell: BoardCellView | null = null;
   let r0 = -1;
   let f0 = -1;
-  for (let r = 0; r < parsed.size; r++) {
-    for (let f = 0; f < parsed.size; f++) {
+  for (let r = 0; r < parsed.rows; r++) {
+    for (let f = 0; f < parsed.cols; f++) {
       const c = parsed.grid[r][f];
       if (c && c.square === from) {
         cell = c;
@@ -877,9 +1260,8 @@ export function getVariantPremoveTargets(
 
   const pieceColor = cell.color;
   const targets: string[] = [];
-  const size = parsed.size;
   const add = (r: number, f: number) => {
-    if (r >= 0 && r < size && f >= 0 && f < size) {
+    if (r >= 0 && r < parsed.rows && f >= 0 && f < parsed.cols) {
       targets.push(`${parsed.files[f]}${parsed.ranks[r]}`);
     }
   };
@@ -892,8 +1274,13 @@ export function getVariantPremoveTargets(
       add(r0 + dr, f0 + 1);
       if (pawnBack) add(r0 - dr, f0);
       if (variant !== 'tinyhouse') {
-        const startRow = pieceColor === 'w' ? 6 : 1;
-        if (r0 === startRow) add(r0 + 2 * dr, f0);
+        const startRow = pieceColor === 'w' ? parsed.rows - 2 : 1;
+        if (r0 === startRow) {
+          const maxSteps = variant === 'chess256' ? (modifiers.includes('max-range-3') ? 3 : 4) : 2;
+          for (let step = 2; step <= maxSteps; step++) {
+            add(r0 + step * dr, f0);
+          }
+        }
       }
       break;
     }
@@ -934,6 +1321,13 @@ export function getVariantPremoveTargets(
       ]) {
         for (let s = 1; s <= maxRange; s++) add(r0 + dr * s, f0 + df * s);
       }
+      if (modifiers.includes('queen-is-royal')) {
+        const homeRow = pieceColor === 'w' ? parsed.rows - 1 : 0;
+        if (r0 === homeRow) {
+          add(homeRow, 0);
+          add(homeRow, parsed.cols - 1);
+        }
+      }
       break;
     }
     case 'k': {
@@ -943,7 +1337,13 @@ export function getVariantPremoveTargets(
           add(r0 + dr, f0 + df);
         }
       }
-      if (variant !== 'tinyhouse') {
+      if (isBigBoardVariant(variant)) {
+        const homeRow = pieceColor === 'w' ? parsed.rows - 1 : 0;
+        if (r0 === homeRow && f0 === 8) {
+          add(homeRow, 11);
+          add(homeRow, 5);
+        }
+      } else if (variant !== 'tinyhouse') {
         const homeRow = pieceColor === 'w' ? 7 : 0;
         if (r0 === homeRow) {
           add(homeRow, 6);

@@ -1,4 +1,11 @@
-import type { BotId, BotMoveResponse, ChessVariant, EvalScore, GameModifierId } from '../types/chess';
+import type {
+  BotId,
+  BotMoveResponse,
+  ChessVariant,
+  CustomBotConfig,
+  EvalScore,
+  GameModifierId,
+} from '../types/chess';
 import type { MoveAnalysisResult } from './botBrain';
 import type { WorkerRequest, WorkerResponse } from './chessWorker';
 
@@ -48,6 +55,7 @@ class ChessEngineClient {
     variant: ChessVariant = 'standard',
     modifiers: GameModifierId[] = [],
     subMovesLeft?: number,
+    customBotConfig?: CustomBotConfig,
   ): Promise<BotMoveResponse | null> {
     const res = await this.send<Extract<WorkerResponse, { type: 'botMoveResult' }>>({
       type: 'botMove',
@@ -57,6 +65,7 @@ class ChessEngineClient {
       modifiers,
       subMovesLeft,
       historyFens,
+      customBotConfig,
     });
     return res.result;
   }

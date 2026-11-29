@@ -1,6 +1,6 @@
 import type { Color, PieceSymbol } from 'chess.js';
 
-export type ChessVariant = 'standard' | 'random' | 'fischer' | 'tinyhouse' | 'echo';
+export type ChessVariant = 'standard' | 'random' | 'fischer' | 'tinyhouse' | 'echo' | 'chess128' | 'chess256';
 
 export type GameModifierId =
   | 'capture-king'
@@ -33,9 +33,73 @@ export type BotId =
   | 'the-sinister'
   | 'worst-fish'
   | 'draw-fish'
-  | 'cheat-gpt';
+  | 'cheat-gpt'
+  | 'custom-ai';
 
-export type BotCategory = 'standard' | 'special';
+export type BotCategory = 'standard' | 'special' | 'custom';
+
+export type CustomTargetQuality =
+  | 'normal'
+  | 'best'
+  | 'excellent'
+  | 'good'
+  | 'inaccuracy'
+  | 'mistake'
+  | 'blunder'
+  | 'brilliant'
+  | 'draw'
+  | 'worst';
+
+export interface CustomPieceWeights {
+  /** 0..3: strongly protect & refuse to lose/trade this piece */
+  protect: number;
+  /** -1.5..3: strongly prefer moving, developing, and playing tactics with this piece */
+  favorite: number;
+  /** 0..3: prioritize capturing or attacking the opponent's pieces of this type */
+  huntEnemy: number;
+  /** 0..3: actively look to sacrifice this piece for initiative/tactics */
+  sacrifice: number;
+}
+
+export interface CustomBotConfig {
+  prompt: string;
+  name: string;
+  autoName: string;
+  targetElo: number;
+  eloLabel: string;
+  targetQuality: CustomTargetQuality;
+  pieces: Record<PieceSymbol, CustomPieceWeights>;
+  /** 0..3: seek direct forks and 1-move fork setups */
+  forkWeight: number;
+  /** 0..3: prioritize checks and king harassment */
+  checkWeight: number;
+  /** -1.5..3: negative = defensive/solid, positive = sharp/attacking */
+  aggression: number;
+  /** -2..2: negative = avoid trades, positive = simplify/trade pieces */
+  tradePreference: number;
+  /** -1.5..2: negative = flank/rim/weird, positive = center control/outposts */
+  centerControl: number;
+  /** -2..2: negative = refuse castling / king walk, positive = castle early */
+  castlingPreference: number;
+  /** 0..2.5: push passed pawns and promote aggressively */
+  promotionGreed: number;
+  /** Prefer underpromoting to a Knight when promoting */
+  preferUnderpromoKnight: boolean;
+  /** 0..0.45: optional illegal move probability if user explicitly asks for cheating */
+  cheatChance: number;
+  /** Skip opening book so custom playstyle shows from move 1 */
+  skipBook: boolean;
+  /** Highlighted piece emblem for avatar */
+  emblemPiece: PieceSymbol;
+  /** Accent color matching the bot's personality */
+  emblemAccent: string;
+  /** Short role label */
+  role: string;
+  /** Short style label */
+  openingStyle: string;
+  /** Human-readable parsed directives shown in the UI */
+  traits: string[];
+}
 
 export interface BotProfile {
   id: BotId;

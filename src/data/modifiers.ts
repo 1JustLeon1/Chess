@@ -46,9 +46,9 @@ export const GAME_MODIFIERS: ModifierProfile[] = [
     name: 'Royal Queen',
     shortName: 'Royal Queen',
     category: 'win-condition',
-    tagline: 'Trap the Queen to win the match',
+    tagline: 'Only the Queen is royal — and she can castle too',
     description:
-      'Your Queen is royal just like the King while keeping full Queen movement. You cannot leave her under attack, and trapping her with no escape loses immediately.',
+      'Your Queen is the sole royal piece while keeping full Queen captures and movement. Checks on the King don’t matter and the King can be captured like a piece slightly stronger than a pawn, while both your Queen and King can castle.',
     accent: '#C97BDB',
     incompatibleModifiers: ['capture-king', 'extinction'],
     incompatibleVariants: ['tinyhouse', 'echo'],

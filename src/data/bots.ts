@@ -1,4 +1,9 @@
 import type { BotId, BotProfile, MoveClassification } from '../types/chess';
+import {
+  DEFAULT_CUSTOM_BOT_PROMPT,
+  buildCustomBotProfile,
+  compileCustomBotPrompt,
+} from '../engine/customBotCompiler';
 
 export const BOT_PROFILES: BotProfile[] = [
   // 7 Standard Elo-Rated Bots (100 -> Stockfish 17)
@@ -104,7 +109,7 @@ export const BOT_PROFILES: BotProfile[] = [
     role: 'Sacrifice Virtuoso',
     description:
       'Plays top engine moves while actively hunting for dazzling sacrifices, tactical setups, and sequences leading up to brilliant moves.',
-    avatarImage: '/src/assets/images/bot_mr_brilliant_1795907043916.jpg',
+    avatarImage: '/assets/aistudio/IMG_3157_dd5b8c8d.jpeg',
     emblemAccent: '#1BADA6',
     openingStyle: 'Tactical gambits',
   },
@@ -117,7 +122,7 @@ export const BOT_PROFILES: BotProfile[] = [
     role: 'Relentless Attacker',
     description:
       'Always chooses the sharpest, most violent king-hunting attack available without ever compromising engine-level accuracy.',
-    avatarImage: '/src/assets/images/bot_the_sinister_1795907044270.jpg',
+    avatarImage: '/assets/aistudio/IMG_3158_dade4f59.jpeg',
     emblemAccent: '#D14B4B',
     openingStyle: 'Sharp assaults',
   },
@@ -130,7 +135,7 @@ export const BOT_PROFILES: BotProfile[] = [
     role: 'Reverse Mastermind',
     description:
       'Its sole mission is to get checkmated as quickly as possible. Throws away its queen, exposes its king, and begs for mate.',
-    avatarImage: '/src/assets/images/bot_worst_fish_1795907046171.jpg',
+    avatarImage: '/assets/aistudio/IMG_3162_0b318827.jpeg',
     emblemAccent: '#E07A38',
     openingStyle: 'Self-sabotage',
   },
@@ -143,7 +148,7 @@ export const BOT_PROFILES: BotProfile[] = [
     role: 'Equilibrium Seeker',
     description:
       'Obsessed with exact 0.00 balance. Gives back material if ahead and defends heroically if behind to lock the evaluation bar at dead even.',
-    avatarImage: '/src/assets/images/bot_draw_fish_1795907045433.jpg',
+    avatarImage: '/assets/aistudio/IMG_3161_254eff41.jpeg',
     emblemAccent: '#6E93B5',
     openingStyle: 'Symmetric balance',
   },
@@ -160,6 +165,9 @@ export const BOT_PROFILES: BotProfile[] = [
     emblemAccent: '#9B5DE5',
     openingStyle: 'Illegal chaos',
   },
+
+  // Custom Prompt AI (100% client-side, customizable)
+  buildCustomBotProfile(compileCustomBotPrompt(DEFAULT_CUSTOM_BOT_PROMPT)),
 ];
 
 export const BOT_MAP: Record<BotId, BotProfile> = BOT_PROFILES.reduce(

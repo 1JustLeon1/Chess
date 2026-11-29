@@ -1,5 +1,15 @@
 import { useEffect, useState } from 'react';
-import { ArrowLeftRight, Check, Lock, Play, RotateCcw, Shuffle, SlidersHorizontal, Swords } from 'lucide-react';
+import {
+  ArrowLeftRight,
+  Check,
+  Lock,
+  Play,
+  RotateCcw,
+  Shuffle,
+  SlidersHorizontal,
+  Sparkles,
+  Swords,
+} from 'lucide-react';
 import { BOT_MAP, SPECIAL_BOTS, STANDARD_BOTS } from '../data/bots';
 import {
   GAME_MODIFIERS,
@@ -9,10 +19,12 @@ import {
   type ModifierCategory,
 } from '../data/modifiers';
 import { CHESS_VARIANTS, VARIANT_MAP } from '../data/variants';
+import { CUSTOM_BOT_PRESETS } from '../engine/customBotCompiler';
 import type {
   BotId,
   BotProfile,
   ChessVariant,
+  CustomBotConfig,
   GameModifierId,
   MatchMode,
   PlaySideChoice,
@@ -30,6 +42,12 @@ interface BotSelectorProps {
   whiteBotId: BotId;
   blackBotId: BotId;
   sideChoice: PlaySideChoice;
+  customBotPrompt: string;
+  customBotName: string;
+  customBotConfig: CustomBotConfig;
+  customBotProfile: BotProfile;
+  onChangeCustomBotPrompt: (prompt: string) => void;
+  onChangeCustomBotName: (name: string) => void;
   onChangeMode: (mode: MatchMode) => void;
   onSelectVariant: (variant: ChessVariant) => void;
   onToggleModifier: (id: GameModifierId) => void;
@@ -103,6 +121,12 @@ export function BotSelector({
   whiteBotId,
   blackBotId,
   sideChoice,
+  customBotPrompt,
+  customBotName,
+  customBotConfig,
+  customBotProfile,
+  onChangeCustomBotPrompt,
+  onChangeCustomBotName,
   onChangeMode,
   onSelectVariant,
   onToggleModifier,
@@ -121,9 +145,12 @@ export function BotSelector({
     setActiveTab(initialTab);
   }, [initialTab]);
 
-  const activeBot = BOT_MAP[selectedBotId] ?? STANDARD_BOTS[2];
-  const whiteBot = BOT_MAP[whiteBotId] ?? SPECIAL_BOTS[0];
-  const blackBot = BOT_MAP[blackBotId] ?? SPECIAL_BOTS[1];
+  const resolveBot = (id: BotId, fallback: BotProfile): BotProfile =>
+    id === 'custom-ai' ? customBotProfile : BOT_MAP[id] ?? fallback;
+
+  const activeBot = resolveBot(selectedBotId, STANDARD_BOTS[2]);
+  const whiteBot = resolveBot(whiteBotId, SPECIAL_BOTS[0]);
+  const blackBot = resolveBot(blackBotId, SPECIAL_BOTS[1]);
   const activeVariant = VARIANT_MAP[variant];
 
   const handleCardClick = (id: BotId) => {
@@ -550,11 +577,11 @@ export function BotSelector({
                 </p>
               </div>
               <span className="text-xs font-mono-tabular text-[#9C968C] shrink-0">
-                {activeVariant.boardSize}×{activeVariant.boardSize} Board
+                {activeVariant.cols}×{activeVariant.rows} Board · {activeVariant.cols * activeVariant.rows} sq
               </span>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
               {CHESS_VARIANTS.map((v) => {
                 const selected = v.id === variant;
                 return (
@@ -585,6 +612,155 @@ export function BotSelector({
               <span className="font-semibold text-[#F4F0E8]">{activeVariant.name}:</span>{' '}
               {activeVariant.rulesSummary}
             </p>
+          </section>
+
+          {/* Custom Prompt Bot Builder (100% Offline, No API Key) */}
+          <section className="mb-8">
+            <div className="flex items-baseline justify-between gap-3 mb-3.5">
+              <div>
+                <h2 className="font-display text-lg font-semibold text-[#F4F0E8] flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-[#C69C53]" />
+                  <span>Custom Prompt Bot</span>
+                </h2>
+                <p className="text-xs text-[#9C968C] mt-0.5">
+                  Describe any playstyle, Elo, piece rule, or move rating in plain English — runs 100% locally in your browser with no API key.
+                </p>
+              </div>
+              <span className="text-xs font-mono-tabular text-[#9C968C] shrink-0">Offline Engine</span>
+            </div>
+
+            {(() => {
+              const customMeta = getSelectionMeta('custom-ai');
+              return (
+                <div
+                  className={`rounded-xl border p-4 sm:p-5 transition-colors ${
+                    customMeta.isSelected
+                      ? 'bg-[#26221D] border-[#C69C53]'
+                      : 'bg-[#1D1B18] border-[#E8E4DC]/12'
+                  }`}
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-[#E8E4DC]/10">
+                    <div className="flex items-center gap-3.5 min-w-0 flex-1">
+                      <BotAvatar bot={customBotProfile} size="md" />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <input
+                            type="text"
+                            value={customBotName}
+                            onChange={(e) => onChangeCustomBotName(e.target.value)}
+                            placeholder={customBotConfig.autoName}
+                            aria-label="Custom bot name"
+                            className="bg-transparent border-b border-[#E8E4DC]/15 focus:border-[#C69C53] text-sm font-semibold text-[#F4F0E8] placeholder:text-[#F4F0E8]/85 focus:outline-none py-0.5 w-44 sm:w-52"
+                          />
+                          <span
+                            className="font-mono-tabular text-xs font-semibold"
+                            style={{ color: customBotProfile.emblemAccent }}
+                          >
+                            {customBotProfile.eloLabel}
+                          </span>
+                          {customMeta.label && (
+                            <span className="text-[11px] font-semibold text-[#C69C53]">
+                              · {customMeta.label}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-[#9C968C] mt-0.5">
+                          {customBotProfile.role} · Click name to rename or edit instructions below
+                        </p>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => handleCardClick('custom-ai')}
+                      className={`px-4 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 flex items-center justify-center gap-1.5 ${
+                        customMeta.isSelected
+                          ? 'bg-[#C69C53]/20 text-[#E6C37A] border border-[#C69C53]/50 hover:bg-[#C69C53]/28'
+                          : 'bg-[#C69C53] hover:bg-[#D5AC65] text-[#161512]'
+                      }`}
+                    >
+                      {customMeta.isSelected ? (
+                        <>
+                          <Check className="w-3.5 h-3.5" />
+                          <span>
+                            {matchMode === 'bot-vs-bot'
+                              ? `Assign to ${editingSlot === 'w' ? 'White' : 'Black'}`
+                              : 'Selected Opponent'}
+                          </span>
+                        </>
+                      ) : (
+                        <span>
+                          {matchMode === 'bot-vs-bot'
+                            ? `Use as ${editingSlot === 'w' ? 'White' : 'Black'} Bot`
+                            : 'Select Custom Bot'}
+                        </span>
+                      )}
+                    </button>
+                  </div>
+
+                  <div className="mt-4 space-y-3">
+                    <div>
+                      <label
+                        htmlFor="custom-bot-prompt"
+                        className="block text-[11px] font-medium text-[#B8B1A6] mb-1.5"
+                      >
+                        Behavior Instructions
+                      </label>
+                      <textarea
+                        id="custom-bot-prompt"
+                        rows={2}
+                        value={customBotPrompt}
+                        onChange={(e) => {
+                          onChangeCustomBotPrompt(e.target.value);
+                          if (!customMeta.isSelected) {
+                            handleCardClick('custom-ai');
+                          }
+                        }}
+                        placeholder="e.g. Play like a 3000 elo player who will protect their knights at all cost and always try deviously good knight plays and forks."
+                        className="w-full rounded-lg bg-[#151310] border border-[#E8E4DC]/14 focus:border-[#C69C53] px-3 py-2.5 text-sm text-[#F4F0E8] placeholder:text-[#6E685F] focus:outline-none resize-none leading-relaxed"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] text-[#8E887E] mr-1">Try an example:</span>
+                      {CUSTOM_BOT_PRESETS.map((preset) => {
+                        const isActivePreset = customBotPrompt.trim() === preset.prompt.trim();
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => {
+                              onChangeCustomBotPrompt(preset.prompt);
+                              onChangeCustomBotName('');
+                              handleCardClick('custom-ai');
+                            }}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors ${
+                              isActivePreset
+                                ? 'bg-[#2E2922] border-[#C69C53]/60 text-[#F4F0E8]'
+                                : 'bg-[#23201C] border-[#E8E4DC]/10 text-[#B8B1A6] hover:text-[#F4F0E8] hover:border-[#E8E4DC]/25'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="pt-2.5 border-t border-[#E8E4DC]/8 flex flex-wrap items-center gap-x-2 gap-y-1.5">
+                      <span className="text-[11px] font-medium text-[#8E887E]">Active Directives:</span>
+                      {customBotConfig.traits.map((trait) => (
+                        <span
+                          key={trait}
+                          className="font-mono-tabular text-[11px] px-2 py-0.5 rounded bg-[#161512] border border-[#E8E4DC]/10 text-[#DDD6CA]"
+                        >
+                          {trait}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
           </section>
 
           {/* Special Personalities (5 Extra Bots) */}

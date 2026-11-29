@@ -177,11 +177,12 @@ for (let p = 1; p <= 6; p++) {
 // bits 0..6: from (0x88, 0..119)
 // bits 7..13: to (0x88, 0..119)
 // bits 14..16: promo piece type (0 or 2..5)
-// bits 17..20: flags (1=capture, 2=ep, 4=castle, 8=adjacent-swap-castle)
+// bits 17..21: flags (1=capture, 2=ep, 4=castle, 8=adjacent-swap-castle, 16=queen-castle)
 export const FLAG_CAPTURE = 1;
 export const FLAG_EP = 2;
 export const FLAG_CASTLE = 4;
 export const FLAG_ADJ_CASTLE = 8;
+export const FLAG_QCASTLE = 16;
 
 export function encodeMove(from: number, to: number, promo = 0, flags = 0): number {
   return from | (to << 7) | (promo << 14) | (flags << 17);
@@ -189,7 +190,7 @@ export function encodeMove(from: number, to: number, promo = 0, flags = 0): numb
 export function moveFrom(m: number): number { return m & 0x7f; }
 export function moveTo(m: number): number { return (m >> 7) & 0x7f; }
 export function movePromo(m: number): number { return (m >> 14) & 7; }
-export function moveFlags(m: number): number { return (m >> 17) & 15; }
+export function moveFlags(m: number): number { return (m >> 17) & 31; }
 
 const FILES_STR = 'abcdefgh';
 const PROMO_CHARS = ['', '', 'n', 'b', 'r', 'q'];
@@ -217,6 +218,11 @@ export function moveToUci(m: number, variant: Standard8x8Variant = 'standard'): 
   // Adjacent Swap Castle gets a unique 's' suffix so it never collides with Chess960 castling
   if ((flags & FLAG_ADJ_CASTLE) !== 0) {
     return sqToAlg(fromSq) + sqToAlg(toSq) + 's';
+  }
+
+  // Queen Castling encodes queenSq + rookSq (e.g., d1a1, d1h1) so it never collides with normal Queen slides!
+  if ((flags & FLAG_QCASTLE) !== 0) {
+    return sqToAlg(fromSq) + sqToAlg(toSq);
   }
 
   // For standard castling, emit classic e1g1/e1c1/e8g8/e8c8 UCI so opening books match seamlessly.
@@ -256,9 +262,13 @@ const ZOBRIST_SUBMOVE_H1 = nextRand32();
 const ZOBRIST_SUBMOVE_H2 = nextRand32();
 const ZOBRIST_CASTLE_H1 = new Uint32Array(16);
 const ZOBRIST_CASTLE_H2 = new Uint32Array(16);
+const ZOBRIST_QCASTLE_H1 = new Uint32Array(16);
+const ZOBRIST_QCASTLE_H2 = new Uint32Array(16);
 for (let i = 0; i < 16; i++) {
   ZOBRIST_CASTLE_H1[i] = nextRand32();
   ZOBRIST_CASTLE_H2[i] = nextRand32();
+  ZOBRIST_QCASTLE_H1[i] = nextRand32();
+  ZOBRIST_QCASTLE_H2[i] = nextRand32();
 }
 const ZOBRIST_EP_H1 = new Uint32Array(9);
 const ZOBRIST_EP_H2 = new Uint32Array(9);
@@ -310,6 +320,7 @@ interface UndoState {
   origPiece: number;
   captured: number;
   castle: number;
+  qCastle: number;
   ep: number;
   halfmove: number;
   fullmove: number;
@@ -330,6 +341,7 @@ export class FastChessEngine {
   public board = new Int8Array(128);
   public turn = 1; // 1 = White, -1 = Black
   public castle = 0;
+  public qCastle = 0;
   public wkRookSq = 0x77;
   public wqRookSq = 0x70;
   public bkRookSq = 0x07;
@@ -448,71 +460,95 @@ export class FastChessEngine {
           ? 2
           : 1;
     this.castle = 0;
+    this.qCastle = 0;
     this.wkRookSq = 0x77;
     this.wqRookSq = 0x70;
     this.bkRookSq = 0x07;
     this.bqRookSq = 0x00;
 
-    const cStr = parts[2] || '-';
-    if (cStr !== '-') {
-      const wkFile = this.wkSq >= 0 ? this.wkSq & 7 : -1;
-      const bkFile = this.bkSq >= 0 ? this.bkSq & 7 : -1;
-      for (const ch of cStr) {
-        if (ch === 'K' && wkFile >= 0) {
-          for (let f = 7; f > wkFile; f--) {
+    const rawCStr = parts[2] || '-';
+    const hasSplitCastle = rawCStr.includes('|');
+    const [kCStr, qCStr] = hasSplitCastle ? rawCStr.split('|') : [rawCStr, ''];
+
+    const parseCastlePart = (str: string, anchorWFile: number, anchorBFile: number): number => {
+      let mask = 0;
+      if (!str || str === '-') return 0;
+      for (const ch of str) {
+        if (ch === 'K' && anchorWFile >= 0) {
+          for (let f = 7; f > anchorWFile; f--) {
             if (this.board[0x70 | f] === WR) {
               this.wkRookSq = 0x70 | f;
-              this.castle |= CASTLE_WK;
+              mask |= CASTLE_WK;
               break;
             }
           }
-        } else if (ch === 'Q' && wkFile >= 0) {
-          for (let f = 0; f < wkFile; f++) {
+        } else if (ch === 'Q' && anchorWFile >= 0) {
+          for (let f = 0; f < anchorWFile; f++) {
             if (this.board[0x70 | f] === WR) {
               this.wqRookSq = 0x70 | f;
-              this.castle |= CASTLE_WQ;
+              mask |= CASTLE_WQ;
               break;
             }
           }
-        } else if (ch === 'k' && bkFile >= 0) {
-          for (let f = 7; f > bkFile; f--) {
+        } else if (ch === 'k' && anchorBFile >= 0) {
+          for (let f = 7; f > anchorBFile; f--) {
             if (this.board[0x00 | f] === BR) {
               this.bkRookSq = 0x00 | f;
-              this.castle |= CASTLE_BK;
+              mask |= CASTLE_BK;
               break;
             }
           }
-        } else if (ch === 'q' && bkFile >= 0) {
-          for (let f = 0; f < bkFile; f++) {
+        } else if (ch === 'q' && anchorBFile >= 0) {
+          for (let f = 0; f < anchorBFile; f++) {
             if (this.board[0x00 | f] === BR) {
               this.bqRookSq = 0x00 | f;
-              this.castle |= CASTLE_BQ;
+              mask |= CASTLE_BQ;
               break;
             }
           }
-        } else if (ch >= 'A' && ch <= 'H' && wkFile >= 0) {
+        } else if (ch >= 'A' && ch <= 'H' && anchorWFile >= 0) {
           const rf = ch.charCodeAt(0) - 65;
-          if (this.board[0x70 | rf] === WR && (this.wkSq >> 4) === 7) {
-            if (rf > wkFile) {
+          if (this.board[0x70 | rf] === WR) {
+            if (rf > anchorWFile) {
               this.wkRookSq = 0x70 | rf;
-              this.castle |= CASTLE_WK;
-            } else if (rf < wkFile) {
+              mask |= CASTLE_WK;
+            } else if (rf < anchorWFile) {
               this.wqRookSq = 0x70 | rf;
-              this.castle |= CASTLE_WQ;
+              mask |= CASTLE_WQ;
             }
           }
-        } else if (ch >= 'a' && ch <= 'h' && bkFile >= 0) {
+        } else if (ch >= 'a' && ch <= 'h' && anchorBFile >= 0) {
           const rf = ch.charCodeAt(0) - 97;
-          if (this.board[0x00 | rf] === BR && (this.bkSq >> 4) === 0) {
-            if (rf > bkFile) {
+          if (this.board[0x00 | rf] === BR) {
+            if (rf > anchorBFile) {
               this.bkRookSq = 0x00 | rf;
-              this.castle |= CASTLE_BK;
-            } else if (rf < bkFile) {
+              mask |= CASTLE_BK;
+            } else if (rf < anchorBFile) {
               this.bqRookSq = 0x00 | rf;
-              this.castle |= CASTLE_BQ;
+              mask |= CASTLE_BQ;
             }
           }
         }
+      }
+      return mask;
+    };
+
+    const wkFile = this.wkSq >= 0 && (this.wkSq >> 4) === 7 ? (this.wkSq & 7) : -1;
+    const bkFile = this.bkSq >= 0 && (this.bkSq >> 4) === 0 ? (this.bkSq & 7) : -1;
+    this.castle = parseCastlePart(kCStr, wkFile, bkFile);
+
+    if (this.modifiers.has('queen-is-royal')) {
+      let wqFile = -1;
+      let bqFile = -1;
+      for (let f = 0; f < 8; f++) {
+        if (this.board[0x70 | f] === WQ && wqFile === -1) wqFile = f;
+        if (this.board[0x00 | f] === BQ && bqFile === -1) bqFile = f;
+      }
+      if (hasSplitCastle) {
+        this.qCastle = parseCastlePart(qCStr, wqFile, bqFile);
+      } else {
+        // Fresh standard/Fischer FEN without `|`: initialize Queen castling rights from home-rank Rooks
+        this.qCastle = parseCastlePart(kCStr, wqFile, bqFile);
       }
     }
 
@@ -553,21 +589,31 @@ export class FastChessEngine {
       rows.push(rowStr);
     }
 
-    let cStr = '';
-    if (this.variant === 'fischer') {
-      if (this.castle & CASTLE_WK) cStr += FILES_STR[this.wkRookSq & 7].toUpperCase();
-      if (this.castle & CASTLE_WQ) cStr += FILES_STR[this.wqRookSq & 7].toUpperCase();
-      if (this.castle & CASTLE_BK) cStr += FILES_STR[this.bkRookSq & 7];
-      if (this.castle & CASTLE_BQ) cStr += FILES_STR[this.bqRookSq & 7];
-    } else {
-      if (this.castle & CASTLE_WK) cStr += 'K';
-      if (this.castle & CASTLE_WQ) cStr += 'Q';
-      if (this.castle & CASTLE_BK) cStr += 'k';
-      if (this.castle & CASTLE_BQ) cStr += 'q';
+    const formatCastleBits = (mask: number): string => {
+      let s = '';
+      if (this.variant === 'fischer') {
+        if (mask & CASTLE_WK) s += FILES_STR[this.wkRookSq & 7].toUpperCase();
+        if (mask & CASTLE_WQ) s += FILES_STR[this.wqRookSq & 7].toUpperCase();
+        if (mask & CASTLE_BK) s += FILES_STR[this.bkRookSq & 7];
+        if (mask & CASTLE_BQ) s += FILES_STR[this.bqRookSq & 7];
+      } else {
+        if (mask & CASTLE_WK) s += 'K';
+        if (mask & CASTLE_WQ) s += 'Q';
+        if (mask & CASTLE_BK) s += 'k';
+        if (mask & CASTLE_BQ) s += 'q';
+      }
+      return s;
+    };
+
+    const kStr = formatCastleBits(this.castle);
+    let cStr = kStr || '-';
+    if (this.modifiers.has('queen-is-royal')) {
+      const qStr = formatCastleBits(this.qCastle);
+      cStr = kStr || qStr ? `${kStr || '-'}|${qStr || '-'}` : '-';
     }
 
     const epStr = this.ep !== -1 ? sqToAlg(this.ep) : '-';
-    return `${rows.join('/')} ${this.turn === 1 ? 'w' : 'b'} ${cStr || '-'} ${epStr} ${this.halfmove} ${this.fullmove}`;
+    return `${rows.join('/')} ${this.turn === 1 ? 'w' : 'b'} ${cStr} ${epStr} ${this.halfmove} ${this.fullmove}`;
   }
 
   private hashFenQuick(fen: string): number {
@@ -603,8 +649,8 @@ export class FastChessEngine {
       h1 ^= ZOBRIST_SUBMOVE_H1;
       h2 ^= ZOBRIST_SUBMOVE_H2;
     }
-    h1 ^= ZOBRIST_CASTLE_H1[this.castle];
-    h2 ^= ZOBRIST_CASTLE_H2[this.castle];
+    h1 ^= ZOBRIST_CASTLE_H1[this.castle] ^ ZOBRIST_QCASTLE_H1[this.qCastle];
+    h2 ^= ZOBRIST_CASTLE_H2[this.castle] ^ ZOBRIST_QCASTLE_H2[this.qCastle];
     const epIdx = this.ep !== -1 ? (this.ep & 7) : 8;
     h1 ^= ZOBRIST_EP_H1[epIdx];
     h2 ^= ZOBRIST_EP_H2[epIdx];
@@ -731,18 +777,15 @@ export class FastChessEngine {
 
   public isRoyalInCheck(side: number): boolean {
     if (this.isNoCheckMode()) return false;
-    if (this.isKingAttacked(side)) return true;
-    if (this.modifiers.has('queen-is-royal') && this.isRoyalQueenAttacked(side)) return true;
-    return false;
+    if (this.modifiers.has('queen-is-royal')) {
+      return this.isRoyalQueenAttacked(side);
+    }
+    return this.isKingAttacked(side);
   }
 
   public getAttackedRoyalSquares(side: number): number[] {
     if (this.isNoCheckMode()) return [];
     const out: number[] = [];
-    const kSq = side === 1 ? this.wkSq : this.bkSq;
-    if (kSq !== -1 && this.isSquareAttacked(kSq, -side)) {
-      out.push(kSq);
-    }
     if (this.modifiers.has('queen-is-royal')) {
       const q = side === 1 ? WQ : BQ;
       const b = this.board;
@@ -754,6 +797,11 @@ export class FastChessEngine {
           }
         }
       }
+      return out;
+    }
+    const kSq = side === 1 ? this.wkSq : this.bkSq;
+    if (kSq !== -1 && this.isSquareAttacked(kSq, -side)) {
+      out.push(kSq);
     }
     return out;
   }
@@ -775,6 +823,15 @@ export class FastChessEngine {
     } else {
       if (((sq - 15) & 0x88) === 0 && b[sq - 15] === BP) return 100;
       if (((sq - 17) & 0x88) === 0 && b[sq - 17] === BP) return 100;
+    }
+    const royalQueen = this.modifiers.has('queen-is-royal');
+    // Under Royal Queen, King is a minor foot piece (~160cp) checked right after Pawns!
+    if (royalQueen) {
+      const king = bySide === 1 ? WK : BK;
+      for (let i = 0; i < 8; i++) {
+        const s = sq + QUEEN_DIRS[i];
+        if ((s & 0x88) === 0 && b[s] === king) return 160;
+      }
     }
     // Knight (320)
     const knight = bySide === 1 ? WN : BN;
@@ -818,12 +875,14 @@ export class FastChessEngine {
         step++;
       }
     }
-    if (hasQueen) return 900;
-    // King (10000)
-    const king = bySide === 1 ? WK : BK;
-    for (let i = 0; i < 8; i++) {
-      const s = sq + QUEEN_DIRS[i];
-      if ((s & 0x88) === 0 && b[s] === king) return 10000;
+    if (hasQueen) return royalQueen ? 10000 : 900;
+    if (!royalQueen) {
+      // King (10000)
+      const king = bySide === 1 ? WK : BK;
+      for (let i = 0; i < 8; i++) {
+        const s = sq + QUEEN_DIRS[i];
+        if ((s & 0x88) === 0 && b[s] === king) return 10000;
+      }
     }
     return 0;
   }
@@ -853,9 +912,14 @@ export class FastChessEngine {
         if (target === EMPTY) return false;
         if (side === 1 ? target > 0 : target < 0) return false;
         const absT = Math.abs(target);
-        // Under Puppet Master, never allow illegally capturing a royal King/Queen unless check rules are off
-        if (!noCheck && absT === 6) return false;
-        if (royalQueen && absT === 5) return false;
+        if (!noCheck) {
+          if (royalQueen) {
+            // Only the Queen is royal; the King is a regular capturable piece!
+            if (absT === 5) return false;
+          } else {
+            if (absT === 6) return false;
+          }
+        }
         return true;
       };
 
@@ -995,7 +1059,7 @@ export class FastChessEngine {
                     }
                   }
 
-                  if (!noCheck) {
+                  if (!noCheck && !royalQueen) {
                     const step = kToF >= kF ? 1 : -1;
                     for (let cf = kF; ; cf += step) {
                       if (this.isSquareAttacked(rank | cf, -side)) return;
@@ -1018,7 +1082,7 @@ export class FastChessEngine {
               // Modifier: Adjacent Swap Castling (King right next to friendly Rook on same rank swaps squares)
               if (adjCastle) {
                 const friendlyRook = side === 1 ? WR : BR;
-                const kingAttacked = !noCheck && !isControllingEnemy && this.isSquareAttacked(sq, -side);
+                const kingAttacked = !noCheck && !royalQueen && !isControllingEnemy && this.isSquareAttacked(sq, -side);
                 if (!kingAttacked) {
                   for (const offset of [-1, 1]) {
                     const adj = sq + offset;
@@ -1066,6 +1130,69 @@ export class FastChessEngine {
                 step++;
               }
             }
+
+            // Under Royal Queen, the Queen can also castle with her unmoved Rooks (and swap-castle if enabled)!
+            if (absP === 5 && royalQueen && !capturesOnly) {
+              if (!isControllingEnemy) {
+                const tryQueenCastle = (rightMask: number, rFrom: number, isKingside: boolean) => {
+                  if ((this.qCastle & rightMask) === 0) return;
+                  const expectedRank = side === 1 ? 7 : 0;
+                  if ((sq >> 4) !== expectedRank || (rFrom >> 4) !== expectedRank) return;
+                  const expectedRook = side === 1 ? WR : BR;
+                  if (b[rFrom] !== expectedRook) return;
+
+                  const rank = expectedRank << 4;
+                  const qTo = rank | (isKingside ? 5 : 1); // f1/f8 or b1/b8 (2 squares from d1/d8!)
+                  const rTo = rank | (isKingside ? 4 : 2); // e1/e8 or c1/c8
+
+                  const qF = sq & 7;
+                  const rF = rFrom & 7;
+                  if (isKingside ? rF <= qF : rF >= qF) return;
+                  const qToF = qTo & 7;
+                  const rToF = rTo & 7;
+
+                  const minF = Math.min(qF, rF, qToF, rToF);
+                  const maxF = Math.max(qF, rF, qToF, rToF);
+                  for (let cf = minF; cf <= maxF; cf++) {
+                    const checkSq = rank | cf;
+                    if (checkSq !== sq && checkSq !== rFrom && b[checkSq] !== EMPTY) {
+                      return;
+                    }
+                  }
+
+                  if (!noCheck) {
+                    const step = qToF >= qF ? 1 : -1;
+                    for (let cf = qF; ; cf += step) {
+                      if (this.isSquareAttacked(rank | cf, -side)) return;
+                      if (cf === qToF) break;
+                    }
+                  }
+
+                  moves.push(encodeMove(sq, rFrom, 0, FLAG_QCASTLE));
+                };
+
+                if (side === 1) {
+                  tryQueenCastle(CASTLE_WK, this.wkRookSq, true);
+                  tryQueenCastle(CASTLE_WQ, this.wqRookSq, false);
+                } else {
+                  tryQueenCastle(CASTLE_BK, this.bkRookSq, true);
+                  tryQueenCastle(CASTLE_BQ, this.bqRookSq, false);
+                }
+              }
+
+              if (adjCastle) {
+                const friendlyRook = side === 1 ? WR : BR;
+                const queenAttacked = !noCheck && !isControllingEnemy && this.isSquareAttacked(sq, -side);
+                if (!queenAttacked) {
+                  for (const offset of [-1, 1]) {
+                    const adj = sq + offset;
+                    if ((adj & 0x88) === 0 && b[adj] === friendlyRook) {
+                      moves.push(encodeMove(sq, adj, 0, FLAG_ADJ_CASTLE));
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -1085,9 +1212,10 @@ export class FastChessEngine {
     const side = this.turn;
     const pieceSide = piece > 0 ? 1 : -1;
     const isCastle = (flags & FLAG_CASTLE) !== 0;
+    const isQCastle = (flags & FLAG_QCASTLE) !== 0;
     const isAdjCastle = (flags & FLAG_ADJ_CASTLE) !== 0;
     const captured =
-      isCastle || isAdjCastle
+      isCastle || isQCastle || isAdjCastle
         ? EMPTY
         : (flags & FLAG_EP)
           ? pieceSide === 1
@@ -1099,6 +1227,7 @@ export class FastChessEngine {
       origPiece: piece,
       captured,
       castle: this.castle,
+      qCastle: this.qCastle,
       ep: this.ep,
       halfmove: this.halfmove,
       fullmove: this.fullmove,
@@ -1114,8 +1243,8 @@ export class FastChessEngine {
     let h2 = this.h2;
 
     // Remove old castle, ep & submove hash
-    h1 ^= ZOBRIST_CASTLE_H1[this.castle];
-    h2 ^= ZOBRIST_CASTLE_H2[this.castle];
+    h1 ^= ZOBRIST_CASTLE_H1[this.castle] ^ ZOBRIST_QCASTLE_H1[this.qCastle];
+    h2 ^= ZOBRIST_CASTLE_H2[this.castle] ^ ZOBRIST_QCASTLE_H2[this.qCastle];
     const oldEpIdx = this.ep !== -1 ? (this.ep & 7) : 8;
     h1 ^= ZOBRIST_EP_H1[oldEpIdx];
     h2 ^= ZOBRIST_EP_H2[oldEpIdx];
@@ -1125,7 +1254,7 @@ export class FastChessEngine {
     }
 
     if (isAdjCastle) {
-      // Swap King (on `from`) and adjacent friendly Rook (on `to`)
+      // Swap King or Royal Queen (on `from`) and adjacent friendly Rook (on `to`)
       const rook = b[to];
       const kfZ = pieceToZIdx(piece) * 64 + sqTo64(from);
       const rfZ = pieceToZIdx(rook) * 64 + sqTo64(to);
@@ -1139,17 +1268,57 @@ export class FastChessEngine {
       h1 ^= ZOBRIST_H1[ktZ] ^ ZOBRIST_H1[rtZ];
       h2 ^= ZOBRIST_H2[ktZ] ^ ZOBRIST_H2[rtZ];
 
-      if (pieceSide === 1) {
+      if (piece === WK) {
         this.wkSq = to;
         this.castle &= ~(CASTLE_WK | CASTLE_WQ);
-      } else {
+      } else if (piece === BK) {
         this.bkSq = to;
         this.castle &= ~(CASTLE_BK | CASTLE_BQ);
+      } else if (piece === WQ) {
+        this.qCastle &= ~(CASTLE_WK | CASTLE_WQ);
+      } else if (piece === BQ) {
+        this.qCastle &= ~(CASTLE_BK | CASTLE_BQ);
+      }
+      if (to === this.wkRookSq) { this.castle &= ~CASTLE_WK; this.qCastle &= ~CASTLE_WK; }
+      if (to === this.wqRookSq) { this.castle &= ~CASTLE_WQ; this.qCastle &= ~CASTLE_WQ; }
+      if (to === this.bkRookSq) { this.castle &= ~CASTLE_BK; this.qCastle &= ~CASTLE_BK; }
+      if (to === this.bqRookSq) { this.castle &= ~CASTLE_BQ; this.qCastle &= ~CASTLE_BQ; }
+      this.ep = -1;
+      this.halfmove++;
+    } else if (isQCastle) {
+      // Queen Castling: from = qFrom, to = rFrom -> qTo = f1/b1 (or f8/b8), rTo = e1/c1 (or e8/c8)
+      const rFrom = to;
+      const isKingside = (rFrom & 7) > (from & 7);
+      const rank = from & 0x70;
+      const qTo = rank | (isKingside ? 5 : 1);
+      const rTo = rank | (isKingside ? 4 : 2);
+      const rook = b[rFrom];
+
+      const qfZ = pieceToZIdx(piece) * 64 + sqTo64(from);
+      const rfZ = pieceToZIdx(rook) * 64 + sqTo64(rFrom);
+      h1 ^= ZOBRIST_H1[qfZ] ^ ZOBRIST_H1[rfZ];
+      h2 ^= ZOBRIST_H2[qfZ] ^ ZOBRIST_H2[rfZ];
+      b[from] = EMPTY;
+      b[rFrom] = EMPTY;
+
+      b[qTo] = piece;
+      b[rTo] = rook;
+      const qtZ = pieceToZIdx(piece) * 64 + sqTo64(qTo);
+      const rtZ = pieceToZIdx(rook) * 64 + sqTo64(rTo);
+      h1 ^= ZOBRIST_H1[qtZ] ^ ZOBRIST_H1[rtZ];
+      h2 ^= ZOBRIST_H2[qtZ] ^ ZOBRIST_H2[rtZ];
+
+      if (pieceSide === 1) {
+        this.qCastle &= ~(CASTLE_WK | CASTLE_WQ);
+        this.castle &= ~(isKingside ? CASTLE_WK : CASTLE_WQ);
+      } else {
+        this.qCastle &= ~(CASTLE_BK | CASTLE_BQ);
+        this.castle &= ~(isKingside ? CASTLE_BK : CASTLE_BQ);
       }
       this.ep = -1;
       this.halfmove++;
     } else if (isCastle) {
-      // Generalized Chess960 + Standard castling: from = kFrom, to = rFrom
+      // Generalized Chess960 + Standard King castling: from = kFrom, to = rFrom
       const rFrom = to;
       const isKingside = (rFrom & 7) > (from & 7);
       const rank = from & 0x70;
@@ -1174,9 +1343,11 @@ export class FastChessEngine {
       if (pieceSide === 1) {
         this.wkSq = kTo;
         this.castle &= ~(CASTLE_WK | CASTLE_WQ);
+        this.qCastle &= ~(isKingside ? CASTLE_WK : CASTLE_WQ);
       } else {
         this.bkSq = kTo;
         this.castle &= ~(CASTLE_BK | CASTLE_BQ);
+        this.qCastle &= ~(isKingside ? CASTLE_BK : CASTLE_BQ);
       }
       this.ep = -1;
       this.halfmove++;
@@ -1224,20 +1395,24 @@ export class FastChessEngine {
       h1 ^= ZOBRIST_H1[toZ];
       h2 ^= ZOBRIST_H2[toZ];
 
-      // Update king squares
+      // Update king & royal queen castling rights
       if (piece === WK) {
         this.wkSq = to;
         this.castle &= ~(CASTLE_WK | CASTLE_WQ);
       } else if (piece === BK) {
         this.bkSq = to;
         this.castle &= ~(CASTLE_BK | CASTLE_BQ);
+      } else if (piece === WQ && (from >> 4) === 7) {
+        this.qCastle &= ~(CASTLE_WK | CASTLE_WQ);
+      } else if (piece === BQ && (from >> 4) === 0) {
+        this.qCastle &= ~(CASTLE_BK | CASTLE_BQ);
       }
 
       // Update rook castling rights dynamically (works for both standard & Chess960!)
-      if (from === this.wkRookSq || to === this.wkRookSq) this.castle &= ~CASTLE_WK;
-      if (from === this.wqRookSq || to === this.wqRookSq) this.castle &= ~CASTLE_WQ;
-      if (from === this.bkRookSq || to === this.bkRookSq) this.castle &= ~CASTLE_BK;
-      if (from === this.bqRookSq || to === this.bqRookSq) this.castle &= ~CASTLE_BQ;
+      if (from === this.wkRookSq || to === this.wkRookSq) { this.castle &= ~CASTLE_WK; this.qCastle &= ~CASTLE_WK; }
+      if (from === this.wqRookSq || to === this.wqRookSq) { this.castle &= ~CASTLE_WQ; this.qCastle &= ~CASTLE_WQ; }
+      if (from === this.bkRookSq || to === this.bkRookSq) { this.castle &= ~CASTLE_BK; this.qCastle &= ~CASTLE_BK; }
+      if (from === this.bqRookSq || to === this.bqRookSq) { this.castle &= ~CASTLE_BQ; this.qCastle &= ~CASTLE_BQ; }
 
       // Update en passant square
       if ((piece === WP || piece === BP) && Math.abs(to - from) === 32) {
@@ -1290,8 +1465,8 @@ export class FastChessEngine {
       h1 ^= ZOBRIST_SUBMOVE_H1;
       h2 ^= ZOBRIST_SUBMOVE_H2;
     }
-    h1 ^= ZOBRIST_CASTLE_H1[this.castle];
-    h2 ^= ZOBRIST_CASTLE_H2[this.castle];
+    h1 ^= ZOBRIST_CASTLE_H1[this.castle] ^ ZOBRIST_QCASTLE_H1[this.qCastle];
+    h2 ^= ZOBRIST_CASTLE_H2[this.castle] ^ ZOBRIST_QCASTLE_H2[this.qCastle];
     const newEpIdx = this.ep !== -1 ? (this.ep & 7) : 8;
     h1 ^= ZOBRIST_EP_H1[newEpIdx];
     h2 ^= ZOBRIST_EP_H2[newEpIdx];
@@ -1317,6 +1492,17 @@ export class FastChessEngine {
     if (flags & FLAG_ADJ_CASTLE) {
       b[from] = state.origPiece;
       b[to] = pieceSide === 1 ? WR : BR;
+    } else if (flags & FLAG_QCASTLE) {
+      const rFrom = to;
+      const isKingside = (rFrom & 7) > (from & 7);
+      const rank = from & 0x70;
+      const qTo = rank | (isKingside ? 5 : 1);
+      const rTo = rank | (isKingside ? 4 : 2);
+      const rook = pieceSide === 1 ? WR : BR;
+      b[qTo] = EMPTY;
+      b[rTo] = EMPTY;
+      b[from] = state.origPiece;
+      b[rFrom] = rook;
     } else if (flags & FLAG_CASTLE) {
       const rFrom = to;
       const isKingside = (rFrom & 7) > (from & 7);
@@ -1340,6 +1526,7 @@ export class FastChessEngine {
     }
 
     this.castle = state.castle;
+    this.qCastle = state.qCastle;
     this.ep = state.ep;
     this.halfmove = state.halfmove;
     this.h1 = state.h1;
@@ -1364,7 +1551,10 @@ export class FastChessEngine {
 
     let san = '';
     if (flags & FLAG_ADJ_CASTLE) {
-      san = (to & 7) > (from & 7) ? 'O-O⇄' : 'O-O-O⇄';
+      const prefix = piece === 5 ? 'Q-' : '';
+      san = (to & 7) > (from & 7) ? `${prefix}O-O⇄` : `${prefix}O-O-O⇄`;
+    } else if (flags & FLAG_QCASTLE) {
+      san = (to & 7) > (from & 7) ? 'Q-O-O' : 'Q-O-O-O';
     } else if (flags & FLAG_CASTLE) {
       san = (to & 7) > (from & 7) ? 'O-O' : 'O-O-O';
     } else {
@@ -1380,7 +1570,7 @@ export class FastChessEngine {
         let anyOther = false;
         for (const other of allLegal) {
           if (other === move) continue;
-          if (moveTo(other) !== to || (moveFlags(other) & (FLAG_CASTLE | FLAG_ADJ_CASTLE)) !== 0) continue;
+          if (moveTo(other) !== to || (moveFlags(other) & (FLAG_CASTLE | FLAG_QCASTLE | FLAG_ADJ_CASTLE)) !== 0) continue;
           const oFrom = moveFrom(other);
           if (this.board[oFrom] === rawPiece) {
             anyOther = true;
@@ -1434,7 +1624,8 @@ export class FastChessEngine {
   }
 
   public getMaterialBalanceWhite(): number {
-    const vals = [0, 100, 320, 330, 500, 900, 0];
+    const kVal = this.modifiers.has('queen-is-royal') ? 160 : 0;
+    const vals = [0, 100, 320, 330, 500, 900, kVal];
     let mat = 0;
     for (let r = 0; r < 8; r++) {
       for (let f = 0; f < 8; f++) {
@@ -1457,12 +1648,14 @@ export class FastChessEngine {
     const isBishopPromo = this.modifiers.has('bishop-promotion');
     const isRoyalQueen = this.modifiers.has('queen-is-royal');
     const isCoinFlip = this.modifiers.has('coin-flip-turn');
+    const maxStep = isShortLeash ? 3 : 7;
 
     let mgW = 0, egW = 0, mgB = 0, egB = 0;
     let phase = 0;
     let wbCount = 0, bbCount = 0;
     let wpFiles = 0, bpFiles = 0;
     let wCount = 0, bCount = 0;
+    let wqSq = -1, bqSq = -1;
 
     for (let r = 0; r < 8; r++) {
       for (let f = 0; f < 8; f++) {
@@ -1471,9 +1664,16 @@ export class FastChessEngine {
         if (p === EMPTY) continue;
         if (p > 0) {
           wCount++;
-          mgW += MG_WHITE[p][sq];
-          egW += EG_WHITE[p][sq];
-          phase += PHASE_WEIGHT[p];
+          if (p === WK && isRoyalQueen) {
+            // Under Royal Queen, the King is a regular piece just a little stronger than a pawn (~160cp)
+            const kPos = EG_KING_TABLE[r * 8 + f] >> 1;
+            mgW += 160 + kPos;
+            egW += 160 + kPos;
+          } else {
+            mgW += MG_WHITE[p][sq];
+            egW += EG_WHITE[p][sq];
+            phase += PHASE_WEIGHT[p];
+          }
           if (p === WB) {
             wbCount++;
             if (isBishopPromo) {
@@ -1491,25 +1691,44 @@ export class FastChessEngine {
             mgW += 340;
             egW += 340;
           } else if (p === WQ && isRoyalQueen) {
-            // Royal Queen safety: count safe squares around/reachable so bots trap enemy Queen & protect theirs
+            if (wqSq === -1) wqSq = sq;
+            // Ray-based safe escape check: exits at 3 safe squares so bots confidently capture with the Queen
+            // while still spotting genuine trapping danger (0 or 1 safe escapes)
             let safeEscapes = 0;
-            for (let di = 0; di < 8; di++) {
-              const adj = sq + QUEEN_DIRS[di];
-              if ((adj & 0x88) === 0 && b[adj] <= 0 && !this.isSquareAttacked(adj, -1)) {
-                safeEscapes++;
+            for (let di = 0; di < 8 && safeEscapes < 3; di++) {
+              const d = QUEEN_DIRS[di];
+              let s = sq + d;
+              let step = 1;
+              while ((s & 0x88) === 0 && step <= maxStep) {
+                const tp = b[s];
+                if (tp > 0) break;
+                if (!this.isSquareAttacked(s, -1)) {
+                  safeEscapes++;
+                  if (safeEscapes >= 3) break;
+                }
+                if (tp !== EMPTY) break;
+                s += d;
+                step++;
               }
             }
-            if (safeEscapes <= 2) {
-              mgW -= (3 - safeEscapes) * 55;
-              egW -= (3 - safeEscapes) * 55;
+            if (safeEscapes <= 1) {
+              const pen = (2 - safeEscapes) * 45;
+              mgW -= pen;
+              egW -= pen;
             }
           }
         } else {
           bCount++;
           const ap = -p;
-          mgB += MG_BLACK[ap][sq];
-          egB += EG_BLACK[ap][sq];
-          phase += PHASE_WEIGHT[ap];
+          if (ap === 6 && isRoyalQueen) {
+            const kPos = EG_KING_TABLE[(7 - r) * 8 + f] >> 1;
+            mgB += 160 + kPos;
+            egB += 160 + kPos;
+          } else {
+            mgB += MG_BLACK[ap][sq];
+            egB += EG_BLACK[ap][sq];
+            phase += PHASE_WEIGHT[ap];
+          }
           if (ap === 3) {
             bbCount++;
             if (isBishopPromo) {
@@ -1526,16 +1745,28 @@ export class FastChessEngine {
             mgB += 340;
             egB += 340;
           } else if (ap === 5 && isRoyalQueen) {
+            if (bqSq === -1) bqSq = sq;
             let safeEscapes = 0;
-            for (let di = 0; di < 8; di++) {
-              const adj = sq + QUEEN_DIRS[di];
-              if ((adj & 0x88) === 0 && b[adj] >= 0 && !this.isSquareAttacked(adj, 1)) {
-                safeEscapes++;
+            for (let di = 0; di < 8 && safeEscapes < 3; di++) {
+              const d = QUEEN_DIRS[di];
+              let s = sq + d;
+              let step = 1;
+              while ((s & 0x88) === 0 && step <= maxStep) {
+                const tp = b[s];
+                if (tp < 0) break;
+                if (!this.isSquareAttacked(s, 1)) {
+                  safeEscapes++;
+                  if (safeEscapes >= 3) break;
+                }
+                if (tp !== EMPTY) break;
+                s += d;
+                step++;
               }
             }
-            if (safeEscapes <= 2) {
-              mgB -= (3 - safeEscapes) * 55;
-              egB -= (3 - safeEscapes) * 55;
+            if (safeEscapes <= 1) {
+              const pen = (2 - safeEscapes) * 45;
+              mgB -= pen;
+              egB -= pen;
             }
           }
         }
@@ -1554,7 +1785,7 @@ export class FastChessEngine {
     if (wbCount >= 2) { mgW += 30; egW += 45; }
     if (bbCount >= 2) { mgB += 30; egB += 45; }
 
-    // Rook on open / semi-open file & king pawn shield
+    // Rook on open / semi-open file & royal pawn shield
     for (let r = 0; r < 8; r++) {
       for (let f = 0; f < 8; f++) {
         const sq = (r << 4) | f;
@@ -1575,15 +1806,17 @@ export class FastChessEngine {
       }
     }
 
-    // Simple king pawn shield in middlegame
+    // Royal pawn shield in middlegame (King normally, or Royal Queen when queen-is-royal is active)
     if (phase >= 8 && !isExtinction) {
       const shieldMul = isCoinFlip ? 1.6 : 1;
-      if (this.wkSq >= 0) {
-        const wkf = this.wkSq & 7;
-        const wkr = this.wkSq >> 4;
-        if (wkr === 7 && (wkf >= 5 || wkf <= 2)) {
+      const wRoyal = isRoyalQueen ? wqSq : this.wkSq;
+      const bRoyal = isRoyalQueen ? bqSq : this.bkSq;
+      if (wRoyal >= 0) {
+        const rf = wRoyal & 7;
+        const rr = wRoyal >> 4;
+        if (rr === 7 && (rf >= 5 || rf <= 2)) {
           for (let df = -1; df <= 1; df++) {
-            const nf = wkf + df;
+            const nf = rf + df;
             if (nf >= 0 && nf <= 7) {
               if (b[(6 << 4) | nf] === WP) mgW += 12 * shieldMul;
               else if (b[(5 << 4) | nf] === WP) mgW += 6 * shieldMul;
@@ -1591,12 +1824,12 @@ export class FastChessEngine {
           }
         }
       }
-      if (this.bkSq >= 0) {
-        const bkf = this.bkSq & 7;
-        const bkr = this.bkSq >> 4;
-        if (bkr === 0 && (bkf >= 5 || bkf <= 2)) {
+      if (bRoyal >= 0) {
+        const rf = bRoyal & 7;
+        const rr = bRoyal >> 4;
+        if (rr === 0 && (rf >= 5 || rf <= 2)) {
           for (let df = -1; df <= 1; df++) {
-            const nf = bkf + df;
+            const nf = rf + df;
             if (nf >= 0 && nf <= 7) {
               if (b[(1 << 4) | nf] === BP) mgB += 12 * shieldMul;
               else if (b[(2 << 4) | nf] === BP) mgB += 6 * shieldMul;
@@ -1618,9 +1851,38 @@ export class FastChessEngine {
       }
     }
 
+    // Endgame mop-up evaluation: push the losing royal piece toward the edge/corner to force mate
+    const wMopSq = isRoyalQueen ? wqSq : this.wkSq;
+    const bMopSq = isRoyalQueen ? bqSq : this.bkSq;
+    if (!isExtinction && wMopSq >= 0 && bMopSq >= 0) {
+      const matDiff = egW - egB;
+      if (matDiff >= 450 && bCount <= 3) {
+        const bkr = bMopSq >> 4;
+        const bkf = bMopSq & 7;
+        const wkr = wMopSq >> 4;
+        const wkf = wMopSq & 7;
+        const centerDist = Math.abs(bkr - 3.5) + Math.abs(bkf - 3.5);
+        const royalDist = Math.abs(wkr - bkr) + Math.abs(wkf - bkf);
+        egW += Math.round(centerDist * 16 + (14 - royalDist) * 7);
+      } else if (matDiff <= -450 && wCount <= 3) {
+        const wkr = wMopSq >> 4;
+        const wkf = wMopSq & 7;
+        const bkr = bMopSq >> 4;
+        const bkf = bMopSq & 7;
+        const centerDist = Math.abs(wkr - 3.5) + Math.abs(wkf - 3.5);
+        const royalDist = Math.abs(wkr - bkr) + Math.abs(wkf - bkf);
+        egB += Math.round(centerDist * 16 + (14 - royalDist) * 7);
+      }
+    }
+
     const mgPhase = phase > 24 ? 24 : phase;
     const egPhase = 24 - mgPhase;
-    const scoreWhite = (((mgW - mgB) * mgPhase + (egW - egB) * egPhase) / 24) | 0;
+    let scoreWhite = (((mgW - mgB) * mgPhase + (egW - egB) * egPhase) / 24) | 0;
+    if (this.halfmove >= 100) return 0;
+    if (this.halfmove >= 20) {
+      const damp = Math.max(0.05, (100 - this.halfmove) / 80);
+      scoreWhite = Math.round(scoreWhite * damp);
+    }
     const tempo = this.modifiers.has('double-move') && this.subMovesLeft === 2 ? 26 : 8;
     return this.turn === 1 ? scoreWhite + tempo : -scoreWhite + tempo;
   }
@@ -1637,7 +1899,8 @@ export class FastChessEngine {
     if (flags & FLAG_CAPTURE) {
       const attacker = Math.abs(piece);
       const victim = (flags & FLAG_EP) ? 1 : Math.abs(this.board[to]);
-      if (victim === 6) return 1_900_000; // Capturing King wins immediately in Capture-King!
+      const isRoyalQueen = this.modifiers.has('queen-is-royal');
+      if (victim === 6 && !isRoyalQueen) return 1_900_000; // Capturing King wins immediately in Capture-King!
       if (isEnemyPiece) {
         // Under Puppet Master, moving an opponent's piece to capture YOUR OWN piece is usually bad unless tactical
         return 200_000 - victim * 16;
@@ -1645,6 +1908,12 @@ export class FastChessEngine {
       if (this.variant === 'echo' && attacker !== 6) {
         const gain = MG_VALUE[victim] * 2 - MG_VALUE[attacker];
         return 1_000_000 + gain;
+      }
+      if (isRoyalQueen) {
+        // King is a minor piece slightly stronger than a Pawn (rank 1.5 -> 24 vs Pawn 16, Knight 32)
+        const vRank = victim === 6 ? 24 : victim * 16;
+        const aRank = attacker === 6 ? 2 : attacker;
+        return 1_000_000 + vRank - aRank;
       }
       return 1_000_000 + victim * 16 - attacker;
     }
@@ -1776,10 +2045,15 @@ export class FastChessEngine {
 
     if (canNull) {
       let hasMajorOrMinor = false;
+      const rq = this.modifiers.has('queen-is-royal');
       for (let r = 0; r < 8 && !hasMajorOrMinor; r++) {
         for (let f = 0; f < 8; f++) {
           const p = this.board[(r << 4) | f];
-          if (this.turn === 1 ? (p >= WN && p <= WQ) : (p <= BN && p >= BQ)) {
+          if (
+            this.turn === 1
+              ? (p >= WN && p <= WR) || (!rq && p === WQ)
+              : (p <= BN && p >= BR) || (!rq && p === BQ)
+          ) {
             hasMajorOrMinor = true;
             break;
           }
@@ -1917,12 +2191,59 @@ export class FastChessEngine {
     const legalMoves = this.generateLegalMoves();
     if (legalMoves.length === 0) return [];
 
-    // Cap depth slightly under Puppet Master since branching factor doubles
+    // Cap depth slightly under Puppet Master since branching factor doubles;
+    // grant +1 depth in low-piece endgames (<= 8 pieces) so bots find deeper ladder & corner mates cleanly
+    let totalPieces = 0;
+    for (let r = 0; r < 8; r++) {
+      for (let f = 0; f < 8; f++) {
+        if (this.board[(r << 4) | f] !== EMPTY) totalPieces++;
+      }
+    }
+    const endgameBonus = totalPieces <= 8 && maxDepth >= 3 && !this.modifiers.has('control-opponent') ? 1 : 0;
     const effectiveMaxDepth = this.modifiers.has('control-opponent')
       ? Math.max(1, Math.min(maxDepth, 4))
-      : maxDepth;
+      : maxDepth + endgameBonus;
 
     const side = this.turn;
+    const noCheck = this.isNoCheckMode();
+
+    // Tie-breaker heuristic for equal forced-mate scores: prefer forcing checks and tightening enemy King mobility
+    const mateTieBreak = new Map<number, number>();
+    for (let i = 0; i < legalMoves.length; i++) {
+      const m = legalMoves[i];
+      let tb = 0;
+      if (this.makeMove(m)) {
+        if (this.isTerminalLoss(-side)) {
+          tb += 10_000;
+        } else if (!noCheck && this.turn !== side) {
+          if (this.isRoyalInCheck(-side)) tb += 200;
+          const oppMob = this.generateLegalMoves().length;
+          tb += Math.max(0, 40 - oppMob) * 4;
+        }
+        let oppRoyalSq = side === 1 ? this.bkSq : this.wkSq;
+        if (this.modifiers.has('queen-is-royal')) {
+          const enemyQ = side === 1 ? BQ : WQ;
+          oppRoyalSq = -1;
+          for (let r = 0; r < 8 && oppRoyalSq === -1; r++) {
+            for (let f = 0; f < 8; f++) {
+              if (this.board[(r << 4) | f] === enemyQ) {
+                oppRoyalSq = (r << 4) | f;
+                break;
+              }
+            }
+          }
+        }
+        if (oppRoyalSq >= 0) {
+          const toSq = moveTo(m);
+          const dist = Math.abs((toSq >> 4) - (oppRoyalSq >> 4)) + Math.abs((toSq & 7) - (oppRoyalSq & 7));
+          tb += Math.max(0, 14 - dist);
+        }
+        this.popRepetition();
+        this.unmakeMove(m);
+      }
+      mateTieBreak.set(m, tb);
+    }
+
     let results: RootMoveEval[] = legalMoves.map((m) => ({
       move: m,
       uci: moveToUci(m, this.variant),
@@ -1968,7 +2289,10 @@ export class FastChessEngine {
       }
 
       if (completedDepth) {
-        iterResults.sort((a, b) => b.score - a.score);
+        iterResults.sort((a, b) => {
+          if (b.score !== a.score) return b.score - a.score;
+          return (mateTieBreak.get(b.move) ?? 0) - (mateTieBreak.get(a.move) ?? 0);
+        });
         results = iterResults;
         if (results.length === 1 && d >= 2) break;
       } else {

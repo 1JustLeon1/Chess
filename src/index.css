@@ -45,6 +45,148 @@
   background: rgba(232, 228, 220, 0.25);
 }
 
+/* Brilliant Move Cinema Animation (spotlight dim, piece hover-slam, radial square shockwave, banner pop) */
+@keyframes brilliant-piece-slam {
+  0% {
+    transform: translate(var(--b-dx, 0%), var(--b-dy, 0%)) scale(1);
+    filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.35));
+  }
+  24% {
+    transform: translate(calc(var(--b-dx, 0%) * 0.42), calc(var(--b-dy, 0%) * 0.42 - 24%)) scale(1.22);
+    filter: drop-shadow(0 16px 18px rgba(0, 0, 0, 0.65)) drop-shadow(0 0 12px rgba(38, 212, 204, 0.7));
+  }
+  66% {
+    transform: translate(0%, -22%) scale(1.22);
+    filter: drop-shadow(0 18px 22px rgba(0, 0, 0, 0.7)) drop-shadow(0 0 16px rgba(38, 212, 204, 0.85));
+  }
+  82% {
+    transform: translate(0%, 2%) scale(0.94);
+    filter: drop-shadow(0 2px 10px rgba(38, 212, 204, 0.9));
+  }
+  92% {
+    transform: translate(0%, -3%) scale(1.03);
+    filter: drop-shadow(0 4px 10px rgba(38, 212, 204, 0.5));
+  }
+  100% {
+    transform: translate(0%, 0%) scale(1);
+    filter: drop-shadow(0 0 0 rgba(0, 0, 0, 0));
+  }
+}
+
+@keyframes brilliant-dim-in {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+@keyframes brilliant-dim-out {
+  0% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes brilliant-wave-flash {
+  0% {
+    opacity: 0;
+  }
+  26% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes brilliant-badge-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.2);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.26);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes brilliant-banner-life {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 6px) scale(0.68);
+  }
+  12% {
+    opacity: 1;
+    transform: translate(-50%, -2px) scale(1.05);
+  }
+  20% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  82% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -4px) scale(0.96);
+  }
+}
+
+@keyframes brilliant-board-impact {
+  0% {
+    transform: translateY(0);
+  }
+  35% {
+    transform: translateY(2px);
+  }
+  70% {
+    transform: translateY(-1px);
+  }
+  100% {
+    transform: translateY(0);
+  }
+}
+
+.brilliant-piece-slam {
+  animation: brilliant-piece-slam 660ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.brilliant-dim-in {
+  animation: brilliant-dim-in 140ms ease-out forwards;
+}
+
+.brilliant-dim-out {
+  animation: brilliant-dim-out 200ms ease-out forwards;
+}
+
+.brilliant-wave-flash {
+  opacity: 0;
+  animation: brilliant-wave-flash 380ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.brilliant-badge-pop {
+  opacity: 0;
+  animation: brilliant-badge-pop 280ms cubic-bezier(0.16, 1, 0.3, 1) 520ms forwards;
+}
+
+.brilliant-banner-life {
+  opacity: 0;
+  animation: brilliant-banner-life 1850ms cubic-bezier(0.16, 1, 0.3, 1) 550ms forwards;
+}
+
+.brilliant-board-impact {
+  animation: brilliant-board-impact 150ms ease-out 525ms;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
