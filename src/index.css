@@ -1,0 +1,56 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Fraunces", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: #161512;
+    color: #E8E4DC;
+    overflow-x: hidden;
+  }
+
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Refined dark scrollbar for move lists and bot selector */
+.arena-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.arena-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.arena-scroll::-webkit-scrollbar-thumb {
+  background: rgba(232, 228, 220, 0.14);
+  border-radius: 3px;
+}
+.arena-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(232, 228, 220, 0.25);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

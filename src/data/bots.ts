@@ -1,0 +1,274 @@
+import type { BotId, BotProfile, MoveClassification } from '../types/chess';
+
+export const BOT_PROFILES: BotProfile[] = [
+  // 7 Standard Elo-Rated Bots (100 -> Stockfish 17)
+  {
+    id: 'elo-100',
+    name: 'Barnaby',
+    category: 'standard',
+    eloLabel: '100 Elo',
+    numericElo: 100,
+    role: 'Complete Novice',
+    description:
+      'Barely remembers how the pieces move. Wanders aimlessly, hangs pieces constantly, and rarely notices threats.',
+    emblemPiece: 'p',
+    emblemAccent: '#9E8B76',
+    openingStyle: 'Random pushes',
+  },
+  {
+    id: 'elo-500',
+    name: 'Pip',
+    category: 'standard',
+    eloLabel: '500 Elo',
+    numericElo: 500,
+    role: 'Casual Beginner',
+    description:
+      'Knows basic captures and loves pushing pawns early, but frequently overlooks one-move tactics and undefended pieces.',
+    emblemPiece: 'n',
+    emblemAccent: '#B5895A',
+    openingStyle: 'Impulsive',
+  },
+  {
+    id: 'elo-1000',
+    name: 'Nadia',
+    category: 'standard',
+    eloLabel: '1000 Elo',
+    numericElo: 1000,
+    role: 'Club Novice',
+    description:
+      'Develops minor pieces and castles reasonably, yet still slips into forks, pins, and two-move combinations.',
+    emblemPiece: 'b',
+    emblemAccent: '#7E9E8C',
+    openingStyle: 'Classical basics',
+  },
+  {
+    id: 'elo-1500',
+    name: 'Viktor',
+    category: 'standard',
+    eloLabel: '1500 Elo',
+    numericElo: 1500,
+    role: 'Club Competitor',
+    description:
+      'Solid intermediate tactician who plays principled openings, punishes loose pieces, and fights for the center.',
+    emblemPiece: 'r',
+    emblemAccent: '#6C8EAD',
+    openingStyle: 'Principled',
+  },
+  {
+    id: 'elo-2000',
+    name: 'Elena',
+    category: 'standard',
+    eloLabel: '2000 Elo',
+    numericElo: 2000,
+    role: 'Candidate Master',
+    description:
+      'Calculates forcing variations accurately, converts small positional advantages, and handles endgames cleanly.',
+    emblemPiece: 'q',
+    emblemAccent: '#C69C53',
+    openingStyle: 'Dynamic',
+  },
+  {
+    id: 'elo-2500',
+    name: 'Henrik',
+    category: 'standard',
+    eloLabel: '2500 Elo',
+    numericElo: 2500,
+    role: 'Grandmaster',
+    description:
+      'Relentless strategic pressure paired with deep tactical calculation. Leaves almost no room for error.',
+    emblemPiece: 'k',
+    emblemAccent: '#D4B475',
+    openingStyle: 'Master repertoire',
+  },
+  {
+    id: 'stockfish',
+    name: 'Stockfish 17',
+    category: 'standard',
+    eloLabel: '3600 Elo',
+    numericElo: 3600,
+    role: 'Latest Engine',
+    description:
+      'Pure full-strength calculation with zero mercy. Plays only the objectively strongest engine move on every single turn.',
+    avatarImage: '/src/assets/images/bot_stockfish_1795907042550.jpg',
+    emblemAccent: '#94A3B8',
+    openingStyle: 'Optimal theory',
+  },
+
+  // 5 Extra Special Personality Bots
+  {
+    id: 'mr-brilliant',
+    name: 'Mr Brilliant',
+    category: 'special',
+    eloLabel: '2800 Elo',
+    numericElo: 2800,
+    role: 'Sacrifice Virtuoso',
+    description:
+      'Plays top engine moves while actively hunting for dazzling sacrifices, tactical setups, and sequences leading up to brilliant moves.',
+    avatarImage: '/src/assets/images/bot_mr_brilliant_1795907043916.jpg',
+    emblemAccent: '#1BADA6',
+    openingStyle: 'Tactical gambits',
+  },
+  {
+    id: 'the-sinister',
+    name: 'The Sinister',
+    category: 'special',
+    eloLabel: '2950 Elo',
+    numericElo: 2950,
+    role: 'Relentless Attacker',
+    description:
+      'Always chooses the sharpest, most violent king-hunting attack available without ever compromising engine-level accuracy.',
+    avatarImage: '/src/assets/images/bot_the_sinister_1795907044270.jpg',
+    emblemAccent: '#D14B4B',
+    openingStyle: 'Sharp assaults',
+  },
+  {
+    id: 'worst-fish',
+    name: 'Worst Fish',
+    category: 'special',
+    eloLabel: '-500 Elo',
+    numericElo: 0,
+    role: 'Reverse Mastermind',
+    description:
+      'Its sole mission is to get checkmated as quickly as possible. Throws away its queen, exposes its king, and begs for mate.',
+    avatarImage: '/src/assets/images/bot_worst_fish_1795907046171.jpg',
+    emblemAccent: '#E07A38',
+    openingStyle: 'Self-sabotage',
+  },
+  {
+    id: 'draw-fish',
+    name: 'Draw Fish',
+    category: 'special',
+    eloLabel: '0.00 Elo',
+    numericElo: 2400,
+    role: 'Equilibrium Seeker',
+    description:
+      'Obsessed with exact 0.00 balance. Gives back material if ahead and defends heroically if behind to lock the evaluation bar at dead even.',
+    avatarImage: '/src/assets/images/bot_draw_fish_1795907045433.jpg',
+    emblemAccent: '#6E93B5',
+    openingStyle: 'Symmetric balance',
+  },
+  {
+    id: 'cheat-gpt',
+    name: 'Cheat GPT',
+    category: 'special',
+    eloLabel: '850? Elo',
+    numericElo: 850,
+    role: 'Hallucinating Cheater',
+    description:
+      'Plays clueless 850 Elo chess spiced with shameless illegal moves: summons extra pieces, moves your pieces, slides knights like bishops, and teleports through pawns.',
+    avatarImage: '/src/assets/images/bot_cheat_gpt_1795913612891.jpg',
+    emblemAccent: '#9B5DE5',
+    openingStyle: 'Illegal chaos',
+  },
+];
+
+export const BOT_MAP: Record<BotId, BotProfile> = BOT_PROFILES.reduce(
+  (acc, bot) => {
+    acc[bot.id] = bot;
+    return acc;
+  },
+  {} as Record<BotId, BotProfile>,
+);
+
+export const STANDARD_BOTS = BOT_PROFILES.filter((b) => b.category === 'standard');
+export const SPECIAL_BOTS = BOT_PROFILES.filter((b) => b.category === 'special');
+
+export interface ClassificationMeta {
+  id: MoveClassification;
+  label: string;
+  symbol: string;
+  color: string;
+  textColor: string;
+  description: string;
+}
+
+export const CLASSIFICATION_META: Record<MoveClassification, ClassificationMeta> = {
+  brilliant: {
+    id: 'brilliant',
+    label: 'Brilliant',
+    symbol: '!!',
+    color: '#1BADA6',
+    textColor: '#FFFFFF',
+    description: 'A daring sacrifice or non-obvious tactical resource.',
+  },
+  great: {
+    id: 'great',
+    label: 'Great',
+    symbol: '!',
+    color: '#5C8BB0',
+    textColor: '#FFFFFF',
+    description: 'The only critical move to win or save the game.',
+  },
+  best: {
+    id: 'best',
+    label: 'Best',
+    symbol: '★',
+    color: '#81B64C',
+    textColor: '#FFFFFF',
+    description: 'The top engine recommendation in this position.',
+  },
+  excellent: {
+    id: 'excellent',
+    label: 'Excellent',
+    symbol: '✓',
+    color: '#96BC4B',
+    textColor: '#FFFFFF',
+    description: 'A strong move nearly equal to the engine best.',
+  },
+  good: {
+    id: 'good',
+    label: 'Good',
+    symbol: '●',
+    color: '#88A47C',
+    textColor: '#FFFFFF',
+    description: 'A solid, playable continuation.',
+  },
+  book: {
+    id: 'book',
+    label: 'Book',
+    symbol: 'B',
+    color: '#A88865',
+    textColor: '#FFFFFF',
+    description: 'Established opening theory.',
+  },
+  inaccuracy: {
+    id: 'inaccuracy',
+    label: 'Inaccuracy',
+    symbol: '?!',
+    color: '#E6B830',
+    textColor: '#1B1917',
+    description: 'Slightly weakens the position.',
+  },
+  mistake: {
+    id: 'mistake',
+    label: 'Mistake',
+    symbol: '?',
+    color: '#E58F2A',
+    textColor: '#FFFFFF',
+    description: 'Gives away significant advantage.',
+  },
+  miss: {
+    id: 'miss',
+    label: 'Miss',
+    symbol: '✕',
+    color: '#E86A54',
+    textColor: '#FFFFFF',
+    description: 'Missed a decisive tactical opportunity.',
+  },
+  blunder: {
+    id: 'blunder',
+    label: 'Blunder',
+    symbol: '??',
+    color: '#CA3431',
+    textColor: '#FFFFFF',
+    description: 'A serious error that swings the game.',
+  },
+  cheat: {
+    id: 'cheat',
+    label: 'Illegal Move',
+    symbol: '⚡',
+    color: '#9B5DE5',
+    textColor: '#FFFFFF',
+    description: 'A hallucinated illegal move that breaks the rules of chess.',
+  },
+};

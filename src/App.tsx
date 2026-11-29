@@ -1,0 +1,2152 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { Color } from 'chess.js';
+import {
+  ChevronFirst,
+  ChevronLast,
+  ChevronLeft,
+  ChevronRight,
+  Flag,
+  FlipVertical2,
+  Maximize2,
+  Minimize2,
+  Pause,
+  Play,
+  RotateCcw,
+  Settings,
+  SlidersHorizontal,
+  Swords,
+  Undo2,
+  X,
+} from 'lucide-react';
+import { BOT_MAP, BOT_PROFILES, CLASSIFICATION_META } from './data/bots';
+import {
+  MODIFIER_MAP,
+  sanitizeModifiersForVariant,
+  toggleModifierSafely,
+} from './data/modifiers';
+import {
+  CHESS_VARIANTS,
+  STANDARD_INITIAL_FEN,
+  VARIANT_MAP,
+  createInitialFenForVariant,
+} from './data/variants';
+import { engineClient } from './engine/engineClient';
+import {
+  applyVariantMoveByUci,
+  computeVariantMaterial,
+  evaluateVariantGameOver,
+  findMatchingLegalUci,
+  getTurnFromFen,
+  parseVariantBoard,
+} from './engine/gameSession';
+import { getOpeningNameForFen } from './engine/openings';
+import type {
+  AnyPieceSymbol,
+  BoardSquare,
+  BotId,
+  BotMoveResponse,
+  ChessVariant,
+  EvalScore,
+  GameModifierId,
+  GameOverState,
+  GameSettings,
+  MatchMode,
+  MoveRecord,
+  PlaySideChoice,
+  Premove,
+} from './types/chess';
+import { soundEngine } from './utils/sound';
+import { BotAvatar } from './components/BotAvatar';
+import { BotSelector, type SetupTab } from './components/BotSelector';
+import { ChessBoard } from './components/ChessBoard';
+import { ChessPiece } from './components/ChessPiece';
+import { EvalBar } from './components/EvalBar';
+import { GameOverModal } from './components/GameOverModal';
+import { MoveBadge } from './components/MoveBadge';
+import { SettingsModal } from './components/SettingsModal';
+
+const SETTINGS_STORAGE_KEY = 'grandmaster-arena-settings-v1';
+
+const DEFAULT_SETTINGS: GameSettings = {
+  soundEnabled: true,
+  showLegalMoves: true,
+  allowPremoves: true,
+  showEvalBar: true,
+  showMoveRatings: true,
+  botMoveDelaySec: 2.5,
+  whitePieceColor: 'white',
+  blackPieceColor: 'black',
+  whiteSquareColor: 'white',
+  blackSquareColor: 'black',
+  colorBrightness: 100,
+};
+
+const DROP_PIECE_LABEL: Record<string, string> = {
+  u: 'Horse',
+  w: 'Wazir',
+  f: 'Fers',
+  p: 'Pawn',
+};
+
+function computeBotDelayMs(delaySec: number, jitterRatio: number): number {
+  if (delaySec <= 0) return 0;
+  if (delaySec >= 10) return 10000;
+  const minMs = Math.max(200, Math.round((delaySec - 0.5) * 1000));
+  const maxMs = Math.min(10000, Math.round((delaySec + 0.5) * 1000));
+  return Math.round(minMs + jitterRatio * (maxMs - minMs));
+}
+
+function formatEvalShort(ev: EvalScore): string {
+  if (ev.mate !== null) {
+    if (ev.mate === 0) return ev.cp > 0 ? '1-0' : '0-1';
+    return `${ev.mate > 0 ? '+' : '-'}M${Math.abs(ev.mate)}`;
+  }
+  const v = ev.cp / 100;
+  return `${v > 0 ? '+' : ''}${v.toFixed(2)}`;
+}
+
+function loadInitialSettings(): GameSettings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return DEFAULT_SETTINGS;
+    const parsed = JSON.parse(raw);
+    const migratedDelay =
+      typeof parsed.botMoveDelaySec === 'number'
+        ? Math.max(0, Math.min(10, parsed.botMoveDelaySec))
+        : parsed.fastBotMoves === true
+          ? 0
+          : DEFAULT_SETTINGS.botMoveDelaySec;
+    const migratedBrightness =
+      typeof parsed.colorBrightness === 'number'
+        ? Math.max(50, Math.min(150, parsed.colorBrightness))
+        : DEFAULT_SETTINGS.colorBrightness;
+    return {
+      ...DEFAULT_SETTINGS,
+      ...parsed,
+      botMoveDelaySec: migratedDelay,
+      colorBrightness: migratedBrightness,
+      whitePieceColor: parsed.whitePieceColor ?? DEFAULT_SETTINGS.whitePieceColor,
+      blackPieceColor: parsed.blackPieceColor ?? DEFAULT_SETTINGS.blackPieceColor,
+      whiteSquareColor: parsed.whiteSquareColor ?? DEFAULT_SETTINGS.whiteSquareColor,
+      blackSquareColor: parsed.blackSquareColor ?? DEFAULT_SETTINGS.blackSquareColor,
+    };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
+function groupPocketPieces(pocket: AnyPieceSymbol[]): Array<{ type: AnyPieceSymbol; count: number }> {
+  const order: AnyPieceSymbol[] = ['u', 'w', 'f', 'p'];
+  const counts = new Map<AnyPieceSymbol, number>();
+  for (const p of pocket) {
+    counts.set(p, (counts.get(p) ?? 0) + 1);
+  }
+  return order
+    .filter((t) => (counts.get(t) ?? 0) > 0)
+    .map((t) => ({ type: t, count: counts.get(t)! }));
+}
+
+function initialSubMovesFor(mods: GameModifierId[]): number {
+  return mods.includes('double-move') ? 2 : 1;
+}
+
+export default function App() {
+  const [activeView, setActiveView] = useState<'play' | 'opponents'>('play');
+  const [setupTab, setSetupTab] = useState<SetupTab>('setup');
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settings, setSettings] = useState<GameSettings>(loadInitialSettings);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  // Match setup state
+  const [matchMode, setMatchMode] = useState<MatchMode>('human-vs-bot');
+  const [variant, setVariant] = useState<ChessVariant>('standard');
+  const variantRef = useRef<ChessVariant>('standard');
+  const [modifiers, setModifiers] = useState<GameModifierId[]>([]);
+  const modifiersRef = useRef<GameModifierId[]>([]);
+  const [subMovesLeft, setSubMovesLeft] = useState<number>(1);
+  const subMovesLeftRef = useRef<number>(1);
+  const [coinFlipNotice, setCoinFlipNotice] = useState<string | null>(null);
+  const [botId, setBotId] = useState<BotId>('elo-1000');
+  const [whiteBotId, setWhiteBotId] = useState<BotId>('mr-brilliant');
+  const [blackBotId, setBlackBotId] = useState<BotId>('the-sinister');
+  const [botMatchPaused, setBotMatchPaused] = useState(false);
+  const [sideChoice, setSideChoice] = useState<PlaySideChoice>('w');
+  const [playerColor, setPlayerColor] = useState<Color>('w');
+  const [orientation, setOrientation] = useState<Color>('w');
+
+  // Core game state (variant-native, zero chess.js runtime coupling)
+  const sessionRef = useRef<number>(1);
+  const botTimerRef = useRef<number | null>(null);
+  const pendingBotMoveRef = useRef<{
+    startedAt: number;
+    jitterRatio: number;
+    execute: () => void;
+  } | null>(null);
+  const botMoveDelaySecRef = useRef<number>(settings.botMoveDelaySec);
+  const movesRef = useRef<MoveRecord[]>([]);
+  const [initialFen, setInitialFen] = useState<string>(STANDARD_INITIAL_FEN);
+  const initialFenRef = useRef<string>(STANDARD_INITIAL_FEN);
+  const [liveFen, setLiveFen] = useState<string>(STANDARD_INITIAL_FEN);
+  const liveFenRef = useRef<string>(STANDARD_INITIAL_FEN);
+  const [moves, setMoves] = useState<MoveRecord[]>([]);
+  const [viewPly, setViewPly] = useState<number | null>(null);
+  const [explanationExpanded, setExplanationExpanded] = useState<boolean>(false);
+  const [evalScore, setEvalScore] = useState<EvalScore>({ cp: 15, mate: null });
+  const evalScoreRef = useRef<EvalScore>({ cp: 15, mate: null });
+  const [botThinking, setBotThinking] = useState(false);
+  const [premove, setPremove] = useState<Premove | null>(null);
+  const premoveRef = useRef<Premove | null>(null);
+  const [selectedDropPiece, setSelectedDropPiece] = useState<AnyPieceSymbol | null>(null);
+  const [gameOver, setGameOver] = useState<GameOverState | null>(null);
+  const [gameOverDismissed, setGameOverDismissed] = useState(false);
+
+  const moveListEndRef = useRef<HTMLDivElement>(null);
+
+  const activeBot = BOT_MAP[botId];
+  const whiteBot = BOT_MAP[whiteBotId];
+  const blackBot = BOT_MAP[blackBotId];
+  const activeVariant = VARIANT_MAP[variant];
+
+  const clearBotTimer = useCallback(() => {
+    if (botTimerRef.current !== null) {
+      window.clearTimeout(botTimerRef.current);
+      botTimerRef.current = null;
+    }
+    pendingBotMoveRef.current = null;
+  }, []);
+
+  // Keep refs & sound engine synced; dynamically reschedule any waiting bot move when slider changes
+  useEffect(() => {
+    soundEngine.setEnabled(settings.soundEnabled);
+    botMoveDelaySecRef.current = settings.botMoveDelaySec;
+    try {
+      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    } catch {
+      // Ignore storage quota errors
+    }
+
+    if (pendingBotMoveRef.current) {
+      const pending = pendingBotMoveRef.current;
+      const newTargetMs = computeBotDelayMs(settings.botMoveDelaySec, pending.jitterRatio);
+      const elapsed = performance.now() - pending.startedAt;
+      const remaining = Math.max(0, newTargetMs - elapsed);
+      if (botTimerRef.current !== null) {
+        window.clearTimeout(botTimerRef.current);
+        botTimerRef.current = null;
+      }
+      if (remaining <= 10) {
+        pendingBotMoveRef.current = null;
+        pending.execute();
+      } else {
+        botTimerRef.current = window.setTimeout(pending.execute, remaining);
+      }
+    }
+  }, [settings]);
+
+  useEffect(() => {
+    variantRef.current = variant;
+  }, [variant]);
+
+  useEffect(() => {
+    modifiersRef.current = modifiers;
+  }, [modifiers]);
+
+  useEffect(() => {
+    subMovesLeftRef.current = subMovesLeft;
+  }, [subMovesLeft]);
+
+  useEffect(() => {
+    initialFenRef.current = initialFen;
+  }, [initialFen]);
+
+  useEffect(() => {
+    liveFenRef.current = liveFen;
+  }, [liveFen]);
+
+  useEffect(() => {
+    movesRef.current = moves;
+  }, [moves]);
+
+  useEffect(() => {
+    premoveRef.current = premove;
+  }, [premove]);
+
+  useEffect(() => {
+    evalScoreRef.current = evalScore;
+  }, [evalScore]);
+
+  useEffect(() => {
+    if (!settings.allowPremoves && premove) {
+      setPremove(null);
+    }
+  }, [settings.allowPremoves, premove]);
+
+  useEffect(() => {
+    moveListEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }, [moves.length]);
+
+  useEffect(() => {
+    return () => clearBotTimer();
+  }, [clearBotTimer]);
+
+  // Sync with browser native Fullscreen API when exited via browser Escape
+  useEffect(() => {
+    const onFullscreenChange = () => {
+      if (!document.fullscreenElement) {
+        setIsFullscreen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
+  }, []);
+
+  const enterFullscreen = useCallback(() => {
+    setActiveView('play');
+    setIsFullscreen(true);
+    try {
+      if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
+        document.documentElement.requestFullscreen().catch(() => {});
+      }
+    } catch {
+      // Fullscreen API may be restricted inside sandboxed iframe; fixed full-viewport mode still works
+    }
+  }, []);
+
+  const exitFullscreen = useCallback(() => {
+    setIsFullscreen(false);
+    try {
+      if (document.fullscreenElement && document.exitFullscreen) {
+        document.exitFullscreen().catch(() => {});
+      }
+    } catch {
+      // Ignore exit errors
+    }
+  }, []);
+
+  const updateSettings = useCallback((patch: Partial<GameSettings>) => {
+    setSettings((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const playMoveAudio = useCallback(
+    (
+      move: { captured?: string; san: string; promotion?: string; isDrop?: boolean },
+      isCheck: boolean,
+      isOver: boolean,
+    ) => {
+      if (isOver) {
+        soundEngine.play('gameOver');
+      } else if (isCheck) {
+        soundEngine.play('check');
+      } else if (move.promotion) {
+        soundEngine.play('promote');
+      } else if (move.san.startsWith('O-O')) {
+        soundEngine.play('castle');
+      } else if (move.captured) {
+        soundEngine.play('capture');
+      } else {
+        soundEngine.play('move');
+      }
+    },
+    [],
+  );
+
+  // Commit a variant-legal UCI move (player or bot) and kick off async classification + eval bar update
+  const commitUciMove = useCallback(
+    (uci: string): boolean => {
+      const currentVariant = variantRef.current;
+      const activeModifiers = modifiersRef.current;
+      const currentSubMoves = subMovesLeftRef.current;
+      const fenBefore = liveFenRef.current;
+      const moverColor = getTurnFromFen(fenBefore);
+      const historyFens = [initialFenRef.current, ...movesRef.current.map((m) => m.fenAfter)];
+
+      const applied = applyVariantMoveByUci(
+        fenBefore,
+        currentVariant,
+        uci,
+        activeModifiers,
+        currentSubMoves,
+      );
+      if (!applied) return false;
+
+      const { fenAfter, move, inCheckAfter, nextSubMovesLeft, coinFlipExtraTurn } = applied;
+      const ply = movesRef.current.length + 1;
+      const openingName =
+        currentVariant === 'standard' && activeModifiers.length === 0
+          ? (getOpeningNameForFen(fenAfter) ?? undefined)
+          : undefined;
+      const visitedFens = [...historyFens, fenAfter];
+      const overState = evaluateVariantGameOver(fenAfter, currentVariant, visitedFens, activeModifiers);
+
+      playMoveAudio(move, inCheckAfter, Boolean(overState));
+
+      const newRecord: MoveRecord = {
+        ply,
+        san: move.san,
+        uci: move.uci,
+        from: move.isDrop ? move.to : move.from,
+        to: move.to,
+        color: moverColor,
+        piece: move.piece,
+        captured: move.captured,
+        promotion: move.promotion,
+        isDrop: move.isDrop,
+        movedOpponentPiece: move.movedOpponentPiece,
+        coinFlipExtraTurn,
+        subMovesLeftAfter: nextSubMovesLeft,
+        fenBefore,
+        fenAfter,
+        evalAfter: evalScoreRef.current,
+        openingName,
+      };
+
+      liveFenRef.current = fenAfter;
+      subMovesLeftRef.current = nextSubMovesLeft;
+      movesRef.current = [...movesRef.current, newRecord];
+      setLiveFen(fenAfter);
+      setSubMovesLeft(nextSubMovesLeft);
+      setMoves(movesRef.current);
+      setViewPly(null);
+      setSelectedDropPiece(null);
+
+      if (overState) {
+        setCoinFlipNotice(null);
+        setGameOver(overState);
+        setGameOverDismissed(false);
+        setPremove(null);
+      } else if (activeModifiers.includes('coin-flip-turn')) {
+        const nextSideLabel = getTurnFromFen(fenAfter) === 'w' ? 'White' : 'Black';
+        setCoinFlipNotice(
+          coinFlipExtraTurn
+            ? `Coin Flip: ${nextSideLabel} keeps the turn!`
+            : `Coin Flip: Turn passes to ${nextSideLabel}`,
+        );
+      } else {
+        setCoinFlipNotice(null);
+      }
+
+      // Async board-grounded classification + live evaluation in Web Worker
+      const currentSession = sessionRef.current;
+      engineClient
+        .classifyMove(
+          fenBefore,
+          move.uci,
+          move.san,
+          fenAfter,
+          ply,
+          historyFens,
+          currentVariant,
+          activeModifiers,
+          currentSubMoves,
+        )
+        .then((analysis) => {
+          if (sessionRef.current !== currentSession) return;
+          setEvalScore(analysis.evalAfter);
+          setMoves((prev) =>
+            prev.map((m) =>
+              m.ply === ply
+                ? {
+                    ...m,
+                    classification: analysis.classification,
+                    evalBefore: analysis.evalBefore,
+                    evalAfter: analysis.evalAfter,
+                    bestMoveSan: analysis.bestMoveSan,
+                    openingName: analysis.openingName ?? m.openingName,
+                    comment: analysis.comment,
+                    detailedExplanation: analysis.detailedExplanation,
+                    pvSan: analysis.pvSan,
+                  }
+                : m,
+            ),
+          );
+          if (analysis.classification === 'brilliant') {
+            soundEngine.play('brilliant');
+          }
+        })
+        .catch(() => {});
+
+      return true;
+    },
+    [playMoveAudio],
+  );
+
+  // Resolve a board click/drag (from -> to, optional promotion, or drop:x -> to) into a legal UCI move
+  const commitMove = useCallback(
+    (from: BoardSquare, to: BoardSquare, promotion?: AnyPieceSymbol): boolean => {
+      const matched = findMatchingLegalUci(
+        liveFenRef.current,
+        variantRef.current,
+        from,
+        to,
+        promotion,
+        modifiersRef.current,
+        subMovesLeftRef.current,
+      );
+      if (!matched) return false;
+      return commitUciMove(matched.uci);
+    },
+    [commitUciMove],
+  );
+
+  // Commit a Cheat GPT rule-breaking move safely across any variant & modifiers
+  const commitCheatMove = useCallback(
+    (cheat: Extract<BotMoveResponse, { kind: 'cheat' }>): boolean => {
+      const currentVariant = variantRef.current;
+      const activeModifiers = modifiersRef.current;
+      const fenBefore = liveFenRef.current;
+      const moverColor = getTurnFromFen(fenBefore);
+      const evalBefore = evalScoreRef.current;
+      const historyFens = [initialFenRef.current, ...movesRef.current.map((m) => m.fenAfter)];
+
+      const parsedAfter = parseVariantBoard(cheat.fenAfter, currentVariant, activeModifiers);
+      const ply = movesRef.current.length + 1;
+      const visitedFens = [...historyFens, cheat.fenAfter];
+      const overState = evaluateVariantGameOver(
+        cheat.fenAfter,
+        currentVariant,
+        visitedFens,
+        activeModifiers,
+      );
+      const nextSubMoves = initialSubMovesFor(activeModifiers);
+
+      if (overState) {
+        soundEngine.play('gameOver');
+      } else if (parsedAfter.inCheck) {
+        soundEngine.play('check');
+      } else {
+        soundEngine.play('promote');
+      }
+
+      const newRecord: MoveRecord = {
+        ply,
+        san: cheat.san,
+        uci: `${cheat.from}${cheat.to}`,
+        from: cheat.from,
+        to: cheat.to,
+        color: moverColor,
+        piece: cheat.piece,
+        fenBefore,
+        fenAfter: cheat.fenAfter,
+        evalBefore,
+        evalAfter: cheat.evalAfter,
+        classification: 'cheat',
+        comment: cheat.comment,
+        detailedExplanation: cheat.detailedExplanation,
+        isCheatMove: true,
+        subMovesLeftAfter: nextSubMoves,
+      };
+
+      liveFenRef.current = cheat.fenAfter;
+      subMovesLeftRef.current = nextSubMoves;
+      movesRef.current = [...movesRef.current, newRecord];
+      setEvalScore(cheat.evalAfter);
+      setLiveFen(cheat.fenAfter);
+      setSubMovesLeft(nextSubMoves);
+      setMoves(movesRef.current);
+      setViewPly(null);
+      setSelectedDropPiece(null);
+      setCoinFlipNotice(null);
+
+      if (overState) {
+        setGameOver(overState);
+        setGameOverDismissed(false);
+        setPremove(null);
+      }
+
+      return true;
+    },
+    [],
+  );
+
+  // Trigger bot turn automatically (Human vs Bot AND Bot vs Bot) across all variants & modifiers
+  useEffect(() => {
+    clearBotTimer();
+
+    if (gameOver) {
+      setBotThinking(false);
+      return;
+    }
+
+    const turn = getTurnFromFen(liveFenRef.current);
+
+    let botToMove: BotId | null = null;
+    if (matchMode === 'bot-vs-bot') {
+      if (botMatchPaused || activeView !== 'play') {
+        setBotThinking(false);
+        return;
+      }
+      botToMove = turn === 'w' ? whiteBotId : blackBotId;
+    } else if (turn !== playerColor) {
+      botToMove = botId;
+    }
+
+    if (!botToMove) {
+      setBotThinking(false);
+      return;
+    }
+
+    const currentSession = sessionRef.current;
+    const currentVariant = variantRef.current;
+    const activeModifiers = modifiersRef.current;
+    const currentSubMoves = subMovesLeftRef.current;
+    const fen = liveFenRef.current;
+    const historyFens = [initialFenRef.current, ...movesRef.current.map((m) => m.fenAfter)];
+    setBotThinking(true);
+
+    const startedAt = performance.now();
+    const jitterRatio = Math.random();
+
+    engineClient
+      .getBotMove(fen, botToMove, historyFens, currentVariant, activeModifiers, currentSubMoves)
+      .then((res) => {
+        if (sessionRef.current !== currentSession || !res) {
+          setBotThinking(false);
+          return;
+        }
+
+        const executeMove = () => {
+          botTimerRef.current = null;
+          pendingBotMoveRef.current = null;
+          if (sessionRef.current !== currentSession) return;
+          setBotThinking(false);
+
+          if (res.kind === 'cheat') {
+            commitCheatMove(res);
+          } else {
+            commitUciMove(res.uci);
+          }
+
+          // Execute queued premove only if it is actually the human player's turn now
+          // (respects Double Turn 2nd moves and Coin Flip extra bot turns!)
+          if (matchMode === 'human-vs-bot' && getTurnFromFen(liveFenRef.current) === playerColor) {
+            const queued = premoveRef.current;
+            const curVisited = [initialFenRef.current, ...movesRef.current.map((m) => m.fenAfter)];
+            if (
+              queued &&
+              !evaluateVariantGameOver(
+                liveFenRef.current,
+                variantRef.current,
+                curVisited,
+                modifiersRef.current,
+              )
+            ) {
+              window.setTimeout(() => {
+                if (sessionRef.current !== currentSession) return;
+                if (getTurnFromFen(liveFenRef.current) !== playerColor) return;
+                const pm = premoveRef.current;
+                setPremove(null);
+                if (!pm) return;
+                const moved = commitMove(pm.from, pm.to, pm.promotion);
+                if (!moved) {
+                  soundEngine.play('illegal');
+                }
+              }, 65);
+            }
+          }
+        };
+
+        const targetMs = computeBotDelayMs(botMoveDelaySecRef.current, jitterRatio);
+        const elapsed = performance.now() - startedAt;
+        const wait = Math.max(0, targetMs - elapsed);
+
+        if (wait <= 10) {
+          executeMove();
+        } else {
+          pendingBotMoveRef.current = { startedAt, jitterRatio, execute: executeMove };
+          botTimerRef.current = window.setTimeout(executeMove, wait);
+        }
+      })
+      .catch(() => {
+        if (sessionRef.current === currentSession) {
+          setBotThinking(false);
+        }
+      });
+
+    return () => clearBotTimer();
+  }, [
+    liveFen,
+    variant,
+    modifiers,
+    subMovesLeft,
+    activeView,
+    matchMode,
+    playerColor,
+    botId,
+    whiteBotId,
+    blackBotId,
+    botMatchPaused,
+    gameOver,
+    commitMove,
+    commitUciMove,
+    commitCheatMove,
+    clearBotTimer,
+  ]);
+
+  const startHumanMatch = useCallback(
+    (
+      targetBotId: BotId = botId,
+      targetSide: PlaySideChoice = sideChoice,
+      targetVariant: ChessVariant = variant,
+      targetModifiers: GameModifierId[] = modifiersRef.current,
+    ) => {
+      clearBotTimer();
+      sessionRef.current += 1;
+      engineClient.reset().catch(() => {});
+
+      const sanitizedMods = sanitizeModifiersForVariant(targetModifiers, targetVariant);
+      const startSubMoves = initialSubMovesFor(sanitizedMods);
+      const freshFen = createInitialFenForVariant(targetVariant);
+      const resolvedColor: Color =
+        targetSide === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : targetSide;
+
+      variantRef.current = targetVariant;
+      modifiersRef.current = sanitizedMods;
+      subMovesLeftRef.current = startSubMoves;
+      initialFenRef.current = freshFen;
+      liveFenRef.current = freshFen;
+      movesRef.current = [];
+
+      setVariant(targetVariant);
+      setModifiers(sanitizedMods);
+      setSubMovesLeft(startSubMoves);
+      setCoinFlipNotice(null);
+      setMatchMode('human-vs-bot');
+      setBotMatchPaused(false);
+      setBotId(targetBotId);
+      setSideChoice(targetSide);
+      setPlayerColor(resolvedColor);
+      setOrientation(resolvedColor);
+      setInitialFen(freshFen);
+      setLiveFen(freshFen);
+      setMoves([]);
+      setViewPly(null);
+      setSelectedDropPiece(null);
+      setEvalScore({ cp: targetVariant === 'tinyhouse' ? 0 : 15, mate: null });
+      setBotThinking(false);
+      setPremove(null);
+      setGameOver(null);
+      setGameOverDismissed(false);
+      setActiveView('play');
+    },
+    [botId, sideChoice, variant, clearBotTimer],
+  );
+
+  const startBotVsBotMatch = useCallback(
+    (
+      wBot: BotId = whiteBotId,
+      bBot: BotId = blackBotId,
+      autoStart = false,
+      targetVariant: ChessVariant = variant,
+      targetModifiers: GameModifierId[] = modifiersRef.current,
+    ) => {
+      clearBotTimer();
+      sessionRef.current += 1;
+      engineClient.reset().catch(() => {});
+
+      const sanitizedMods = sanitizeModifiersForVariant(targetModifiers, targetVariant);
+      const startSubMoves = initialSubMovesFor(sanitizedMods);
+      const freshFen = createInitialFenForVariant(targetVariant);
+      variantRef.current = targetVariant;
+      modifiersRef.current = sanitizedMods;
+      subMovesLeftRef.current = startSubMoves;
+      initialFenRef.current = freshFen;
+      liveFenRef.current = freshFen;
+      movesRef.current = [];
+
+      setVariant(targetVariant);
+      setModifiers(sanitizedMods);
+      setSubMovesLeft(startSubMoves);
+      setCoinFlipNotice(null);
+      setMatchMode('bot-vs-bot');
+      setWhiteBotId(wBot);
+      setBlackBotId(bBot);
+      setBotMatchPaused(!autoStart);
+      setOrientation('w');
+      setInitialFen(freshFen);
+      setLiveFen(freshFen);
+      setMoves([]);
+      setViewPly(null);
+      setSelectedDropPiece(null);
+      setEvalScore({ cp: targetVariant === 'tinyhouse' ? 0 : 15, mate: null });
+      setBotThinking(false);
+      setPremove(null);
+      setGameOver(null);
+      setGameOverDismissed(false);
+      setActiveView('play');
+    },
+    [whiteBotId, blackBotId, variant, clearBotTimer],
+  );
+
+  const handleSelectorModeChange = useCallback(
+    (mode: MatchMode) => {
+      setMatchMode(mode);
+      if (mode === 'bot-vs-bot' && moves.length === 0) {
+        setBotMatchPaused(true);
+      }
+    },
+    [moves.length],
+  );
+
+  const handleSelectorVariantChange = useCallback(
+    (nextVariant: ChessVariant) => {
+      const cleaned = sanitizeModifiersForVariant(modifiersRef.current, nextVariant);
+      modifiersRef.current = cleaned;
+      setModifiers(cleaned);
+
+      if (nextVariant !== variantRef.current) {
+        clearBotTimer();
+        sessionRef.current += 1;
+        engineClient.reset().catch(() => {});
+        const freshFen = createInitialFenForVariant(nextVariant);
+        const startSubMoves = initialSubMovesFor(cleaned);
+
+        variantRef.current = nextVariant;
+        subMovesLeftRef.current = startSubMoves;
+        initialFenRef.current = freshFen;
+        liveFenRef.current = freshFen;
+        movesRef.current = [];
+
+        setVariant(nextVariant);
+        setSubMovesLeft(startSubMoves);
+        setCoinFlipNotice(null);
+        setInitialFen(freshFen);
+        setLiveFen(freshFen);
+        setMoves([]);
+        setViewPly(null);
+        setSelectedDropPiece(null);
+        setEvalScore({ cp: nextVariant === 'tinyhouse' ? 0 : 15, mate: null });
+        setBotThinking(false);
+        setPremove(null);
+        setGameOver(null);
+        setGameOverDismissed(false);
+      } else {
+        setVariant(nextVariant);
+      }
+    },
+    [clearBotTimer],
+  );
+
+  const handleToggleModifier = useCallback(
+    (id: GameModifierId) => {
+      setModifiers((prev) => {
+        const next = toggleModifierSafely(prev, id, variantRef.current);
+        modifiersRef.current = next;
+        if (movesRef.current.length === 0) {
+          const nextSub = initialSubMovesFor(next);
+          subMovesLeftRef.current = nextSub;
+          setSubMovesLeft(nextSub);
+        }
+        return next;
+      });
+    },
+    [],
+  );
+
+  const handleClearModifiers = useCallback(() => {
+    modifiersRef.current = [];
+    setModifiers([]);
+    if (movesRef.current.length === 0) {
+      subMovesLeftRef.current = 1;
+      setSubMovesLeft(1);
+    }
+  }, []);
+
+  const handleQuickVariantChange = useCallback(
+    (nextVariant: ChessVariant) => {
+      const cleanedMods = sanitizeModifiersForVariant(modifiersRef.current, nextVariant);
+      if (matchMode === 'bot-vs-bot') {
+        startBotVsBotMatch(whiteBotId, blackBotId, false, nextVariant, cleanedMods);
+      } else {
+        startHumanMatch(botId, sideChoice, nextVariant, cleanedMods);
+      }
+    },
+    [matchMode, whiteBotId, blackBotId, botId, sideChoice, startBotVsBotMatch, startHumanMatch],
+  );
+
+  const restartCurrentMatch = useCallback(() => {
+    if (matchMode === 'bot-vs-bot') {
+      startBotVsBotMatch(whiteBotId, blackBotId, false, variant, modifiersRef.current);
+    } else {
+      startHumanMatch(botId, sideChoice, variant, modifiersRef.current);
+    }
+  }, [matchMode, whiteBotId, blackBotId, botId, sideChoice, variant, startBotVsBotMatch, startHumanMatch]);
+
+  const handlePlayerMove = useCallback(
+    (from: BoardSquare, to: BoardSquare, promotion?: AnyPieceSymbol) => {
+      if (matchMode !== 'human-vs-bot' || gameOver || getTurnFromFen(liveFenRef.current) !== playerColor) {
+        return;
+      }
+      commitMove(from, to, promotion);
+    },
+    [matchMode, gameOver, playerColor, commitMove],
+  );
+
+  const handleSetPremove = useCallback((pm: Premove | null) => {
+    setPremove(pm);
+    if (pm) soundEngine.play('premove');
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    if (matchMode !== 'human-vs-bot') return;
+    const totalPlies = movesRef.current.length;
+    if (totalPlies === 0) return;
+
+    clearBotTimer();
+    sessionRef.current += 1;
+    setBotThinking(false);
+    setPremove(null);
+    setSelectedDropPiece(null);
+    setCoinFlipNotice(null);
+    setGameOver(null);
+    setGameOverDismissed(false);
+
+    // Undo cleanly even across Double Turn or Coin Flip multi-move streaks:
+    // If last move was by the player, undo just that 1 ply; if last moves were by the bot,
+    // unwind all trailing bot moves plus the player's move right before them.
+    let newLen = totalPlies;
+    if (movesRef.current[newLen - 1].color === playerColor) {
+      newLen -= 1;
+    } else {
+      while (newLen > 0 && movesRef.current[newLen - 1].color !== playerColor) {
+        newLen -= 1;
+      }
+      if (newLen > 0 && movesRef.current[newLen - 1].color === playerColor) {
+        newLen -= 1;
+      }
+    }
+
+    const sliced = movesRef.current.slice(0, newLen);
+    const targetFen = newLen > 0 ? sliced[newLen - 1].fenAfter : initialFenRef.current;
+    const targetSubMoves =
+      newLen > 0
+        ? (sliced[newLen - 1].subMovesLeftAfter ?? initialSubMovesFor(modifiersRef.current))
+        : initialSubMovesFor(modifiersRef.current);
+
+    liveFenRef.current = targetFen;
+    subMovesLeftRef.current = targetSubMoves;
+    movesRef.current = sliced;
+    setLiveFen(targetFen);
+    setSubMovesLeft(targetSubMoves);
+    setMoves(sliced);
+    setEvalScore(
+      newLen > 0
+        ? sliced[newLen - 1].evalAfter
+        : { cp: variantRef.current === 'tinyhouse' ? 0 : 15, mate: null },
+    );
+    setViewPly(null);
+  }, [matchMode, playerColor, clearBotTimer]);
+
+  const handleResign = useCallback(() => {
+    if (matchMode !== 'human-vs-bot' || gameOver) return;
+    clearBotTimer();
+    sessionRef.current += 1;
+    setBotThinking(false);
+    setPremove(null);
+    setSelectedDropPiece(null);
+    const winner: Color = playerColor === 'w' ? 'b' : 'w';
+    soundEngine.play('gameOver');
+    setGameOver({
+      winner,
+      reason: 'resignation',
+      headline: winner === 'w' ? 'White wins by resignation' : 'Black wins by resignation',
+      detail: 'You resigned the match.',
+    });
+    setGameOverDismissed(false);
+  }, [matchMode, gameOver, playerColor, clearBotTimer]);
+
+  // Keyboard shortcuts (Escape exits fullscreen, ArrowLeft/ArrowRight browse history)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isFullscreen) {
+        e.preventDefault();
+        exitFullscreen();
+        return;
+      }
+      if (settingsOpen || activeView !== 'play' || moves.length === 0) return;
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setViewPly((prev) => {
+          if (prev === null) return Math.max(0, moves.length - 1);
+          return Math.max(0, prev - 1);
+        });
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        setViewPly((prev) => {
+          if (prev === null) return null;
+          if (prev + 1 >= moves.length) return null;
+          return prev + 1;
+        });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isFullscreen, exitFullscreen, settingsOpen, activeView, moves.length]);
+
+  const isLiveView = viewPly === null || viewPly === moves.length;
+  const displayedMove = useMemo<MoveRecord | null>(() => {
+    if (moves.length === 0) return null;
+    if (isLiveView) return moves[moves.length - 1];
+    if (viewPly === 0) return null;
+    return moves[viewPly - 1] ?? null;
+  }, [moves, isLiveView, viewPly]);
+
+  const displayedFen = useMemo(() => {
+    if (isLiveView) return liveFen;
+    if (viewPly === 0) return initialFen;
+    return moves[viewPly - 1]?.fenAfter ?? liveFen;
+  }, [isLiveView, liveFen, initialFen, viewPly, moves]);
+
+  const displayedEval = useMemo<EvalScore>(() => {
+    if (isLiveView) return evalScore;
+    if (viewPly === 0) return { cp: variant === 'tinyhouse' ? 0 : 15, mate: null };
+    return moves[viewPly - 1]?.evalAfter ?? evalScore;
+  }, [isLiveView, evalScore, viewPly, moves, variant]);
+
+  const material = useMemo(
+    () => computeVariantMaterial(displayedFen, variant, modifiers),
+    [displayedFen, variant, modifiers],
+  );
+
+  const currentOpening = useMemo(() => {
+    if (variant !== 'standard' || modifiers.length > 0) return null;
+    for (let i = moves.length - 1; i >= 0; i--) {
+      if (moves[i].openingName) return moves[i].openingName;
+    }
+    return null;
+  }, [moves, variant, modifiers]);
+
+  // Group move rows by mover color so consecutive White/Black moves under Double Turn or Coin Flip stay in the right column
+  const moveRows = useMemo(() => {
+    const rows: Array<{ num: number; white?: MoveRecord; black?: MoveRecord }> = [];
+    for (const m of moves) {
+      if (m.color === 'w') {
+        rows.push({ num: rows.length + 1, white: m });
+      } else {
+        const last = rows[rows.length - 1];
+        if (last && !last.black) {
+          last.black = m;
+        } else {
+          rows.push({ num: rows.length + 1, black: m });
+        }
+      }
+    }
+    return rows;
+  }, [moves]);
+
+  const isBotVsBot = matchMode === 'bot-vs-bot';
+  const liveTurn = getTurnFromFen(liveFen);
+  const isPlayerTurn = !isBotVsBot && !gameOver && liveTurn === playerColor;
+  const botColor: Color = playerColor === 'w' ? 'b' : 'w';
+  const topSide: Color = orientation === 'w' ? 'b' : 'w';
+  const bottomSide: Color = orientation;
+
+  const renderPlayerStrip = (side: Color) => {
+    const isBotSide = isBotVsBot || side === botColor;
+    const stripBot = isBotVsBot ? (side === 'w' ? whiteBot : blackBot) : activeBot;
+    const captured = side === 'w' ? material.capturedByWhite : material.capturedByBlack;
+    const pocket = side === 'w' ? material.pockets.w : material.pockets.b;
+    const groupedPocket = variant === 'tinyhouse' ? groupPocketPieces(pocket) : [];
+    const canInteractDrop =
+      variant === 'tinyhouse' &&
+      !isBotSide &&
+      isLiveView &&
+      !gameOver &&
+      (isPlayerTurn || settings.allowPremoves);
+    const matAdv = side === 'w' ? material.whiteDiff : -material.whiteDiff;
+    const isTurnNow = !gameOver && liveTurn === side;
+
+    return (
+      <div className="flex items-center justify-between gap-3 px-1 py-1.5 min-h-[50px]">
+        <div className="flex items-center gap-3 min-w-0">
+          {isBotSide ? (
+            <BotAvatar bot={stripBot} size="sm" />
+          ) : (
+            <div className="w-9 h-9 rounded-lg shrink-0 bg-[#25221E] border border-[#E8E4DC]/12 flex items-center justify-center">
+              <div className="w-6 h-6">
+                <ChessPiece
+                  type="k"
+                  color={playerColor}
+                  colorId={playerColor === 'w' ? settings.whitePieceColor : settings.blackPieceColor}
+                  brightness={settings.colorBrightness}
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-semibold text-[#F4F0E8] truncate">
+                {isBotSide ? stripBot.name : 'You'}
+              </span>
+              <span className="text-xs font-mono-tabular text-[#9C968C] whitespace-nowrap">
+                {isBotSide ? stripBot.eloLabel : side === 'w' ? 'White' : 'Black'}
+              </span>
+              {isBotSide && (
+                <span className="hidden sm:inline text-xs text-[#7D776E] truncate">
+                  <span aria-hidden="true">·</span> {isBotVsBot ? (side === 'w' ? 'White' : 'Black') : stripBot.role}
+                </span>
+              )}
+            </div>
+
+            {variant === 'tinyhouse' ? (
+              <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                {groupedPocket.length > 0 ? (
+                  groupedPocket.map(({ type, count }) => {
+                    const isSelectedDrop = !isBotSide && selectedDropPiece === type;
+                    return (
+                      <button
+                        key={type}
+                        type="button"
+                        disabled={!canInteractDrop}
+                        onClick={() => {
+                          if (!canInteractDrop) return;
+                          setSelectedDropPiece((prev) => (prev === type ? null : type));
+                        }}
+                        title={
+                          canInteractDrop
+                            ? `Drop ${DROP_PIECE_LABEL[type] ?? type} onto an empty square`
+                            : `${DROP_PIECE_LABEL[type] ?? type} in reserve`
+                        }
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[11px] font-mono-tabular transition-colors ${
+                          isSelectedDrop
+                            ? 'bg-[#C69C53]/25 border-[#C69C53] text-[#F9E79F]'
+                            : canInteractDrop
+                              ? 'bg-[#26231F] border-[#E8E4DC]/16 hover:border-[#C69C53]/70 text-[#E8E4DC] cursor-pointer'
+                              : 'bg-[#201D1A] border-[#E8E4DC]/10 text-[#9C968C] cursor-default'
+                        }`}
+                      >
+                        <div className="w-4 h-4">
+                          <ChessPiece
+                            type={type}
+                            color={side}
+                            colorId={side === 'w' ? settings.whitePieceColor : settings.blackPieceColor}
+                            brightness={settings.colorBrightness}
+                          />
+                        </div>
+                        <span>×{count}</span>
+                      </button>
+                    );
+                  })
+                ) : (
+                  <span className="text-[11px] text-[#6D675F]">
+                    {isBotSide && isTurnNow && botThinking ? 'Calculating move…' : 'Reserve empty'}
+                  </span>
+                )}
+                {matAdv > 0 && (
+                  <span className="ml-1 font-mono-tabular text-[11px] font-semibold text-[#C69C53]">
+                    +{matAdv}
+                  </span>
+                )}
+              </div>
+            ) : (
+              <div className="flex items-center gap-1 h-4 mt-0.5">
+                {captured.length > 0 ? (
+                  <div className="flex items-center -space-x-1">
+                    {captured.map((p, idx) => (
+                      <div key={`${p}-${idx}`} className="w-3.5 h-3.5">
+                        <ChessPiece
+                          type={p}
+                          color={side === 'w' ? 'b' : 'w'}
+                          colorId={side === 'w' ? settings.blackPieceColor : settings.whitePieceColor}
+                          brightness={settings.colorBrightness}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <span className="text-[11px] text-[#6D675F]">
+                    {isBotSide && isTurnNow && botThinking
+                      ? 'Calculating move…'
+                      : side === 'w'
+                        ? 'White pieces'
+                        : 'Black pieces'}
+                  </span>
+                )}
+                {matAdv > 0 && (
+                  <span className="ml-1.5 font-mono-tabular text-[11px] font-semibold text-[#C69C53]">
+                    +{matAdv}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="shrink-0 text-right">
+          {!isBotSide && selectedDropPiece ? (
+            <button
+              type="button"
+              onClick={() => setSelectedDropPiece(null)}
+              className="inline-flex items-center gap-1 text-xs font-medium text-[#C69C53] hover:text-[#E2BC72] whitespace-nowrap"
+            >
+              <span>Drop {DROP_PIECE_LABEL[selectedDropPiece]}</span>
+              <X className="w-3.5 h-3.5" />
+            </button>
+          ) : !isBotSide && premove ? (
+            <button
+              type="button"
+              onClick={() => setPremove(null)}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#EB7373] hover:text-[#F59595] transition-colors whitespace-nowrap"
+              title="Click or right-click board to cancel premove"
+            >
+              <span>
+                Premove {premove.dropPiece ? `${premove.dropPiece.toUpperCase()}@` : `${premove.from}→`}
+                {premove.to}
+              </span>
+              <X className="w-3.5 h-3.5" />
+            </button>
+          ) : isTurnNow ? (
+            <span className="text-xs font-medium text-[#C69C53] whitespace-nowrap">
+              {isBotVsBot && botMatchPaused
+                ? moves.length === 0
+                  ? 'Ready'
+                  : 'Paused'
+                : isBotSide && botThinking
+                  ? modifiers.includes('double-move')
+                    ? `Thinking (${3 - subMovesLeft}/2)…`
+                    : 'Thinking…'
+                  : modifiers.includes('double-move')
+                    ? `Move ${3 - subMovesLeft} of 2`
+                    : 'To move'}
+            </span>
+          ) : null}
+        </div>
+      </div>
+    );
+  };
+
+  const formattedEvalText = useMemo(() => {
+    if (displayedEval.mate !== null) {
+      if (displayedEval.mate === 0) return displayedEval.cp > 0 ? '1-0' : '0-1';
+      return `${displayedEval.mate > 0 ? '+' : '-'}M${Math.abs(displayedEval.mate)}`;
+    }
+    const v = displayedEval.cp / 100;
+    return `${v > 0 ? '+' : ''}${v.toFixed(2)}`;
+  }, [displayedEval]);
+
+  const botSelectOptions = (
+    <>
+      <optgroup label="Standard Ladder (7 Bots)">
+        {BOT_PROFILES.filter((b) => b.category === 'standard').map((b) => (
+          <option key={b.id} value={b.id}>
+            {b.name} — {b.eloLabel}
+          </option>
+        ))}
+      </optgroup>
+      <optgroup label="Special Personalities (5 Bots)">
+        {BOT_PROFILES.filter((b) => b.category === 'special').map((b) => (
+          <option key={b.id} value={b.id}>
+            {b.name} — {b.role}
+          </option>
+        ))}
+      </optgroup>
+    </>
+  );
+
+  // Fullscreen Mode: ONLY the full-screen board + the vertical evaluation bar (+ minimal exit trigger)
+  if (isFullscreen) {
+    const humanPocket =
+      variant === 'tinyhouse' && !isBotVsBot
+        ? groupPocketPieces(playerColor === 'w' ? material.pockets.w : material.pockets.b)
+        : [];
+
+    return (
+      <div className="fixed inset-0 z-40 bg-[#161512] flex items-center justify-center p-3 sm:p-5 select-none">
+        <button
+          type="button"
+          onClick={exitFullscreen}
+          aria-label="Exit fullscreen"
+          title="Exit fullscreen (Esc)"
+          className="fixed top-3.5 right-3.5 z-50 px-3 py-1.5 rounded-lg bg-[#201E1B]/85 hover:bg-[#2C2925] border border-[#E8E4DC]/14 text-xs font-medium text-[#D8D2C5] hover:text-[#F4F0E8] flex items-center gap-1.5 transition-colors backdrop-blur-sm"
+        >
+          <Minimize2 className="w-3.5 h-3.5" />
+          <span>Exit</span>
+        </button>
+
+        {/* Unobtrusive reserve tray only in Tiny House when the player holds reserve pieces */}
+        {humanPocket.length > 0 && isLiveView && !gameOver && (
+          <div className="fixed bottom-4 right-4 z-50 flex items-center gap-1.5 p-1.5 rounded-xl bg-[#201E1B]/90 border border-[#E8E4DC]/15 backdrop-blur-sm">
+            {humanPocket.map(({ type, count }) => (
+              <button
+                key={type}
+                type="button"
+                onClick={() => setSelectedDropPiece((prev) => (prev === type ? null : type))}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs font-mono-tabular ${
+                  selectedDropPiece === type
+                    ? 'bg-[#C69C53]/30 border-[#C69C53] text-[#F9E79F]'
+                    : 'bg-[#2A2621] border-[#E8E4DC]/12 text-[#E8E4DC]'
+                }`}
+              >
+                <div className="w-5 h-5">
+                  <ChessPiece
+                    type={type}
+                    color={playerColor}
+                    colorId={playerColor === 'w' ? settings.whitePieceColor : settings.blackPieceColor}
+                    brightness={settings.colorBrightness}
+                  />
+                </div>
+                <span>×{count}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div
+          className="flex items-stretch justify-center gap-3"
+          style={{
+            height: 'min(calc(100dvh - 2.5rem), calc(100vw - 4.75rem))',
+          }}
+        >
+          <div className="h-full shrink-0">
+            <EvalBar
+              evalScore={displayedEval}
+              orientation={orientation}
+              gameOverWinner={isLiveView ? gameOver?.winner ?? null : null}
+              whitePieceColor={settings.whitePieceColor}
+              blackPieceColor={settings.blackPieceColor}
+              whiteSquareColor={settings.whiteSquareColor}
+              blackSquareColor={settings.blackSquareColor}
+              colorBrightness={settings.colorBrightness}
+            />
+          </div>
+
+          <div
+            className="aspect-square h-full shrink-0"
+            style={{
+              width: 'min(calc(100dvh - 2.5rem), calc(100vw - 4.75rem))',
+            }}
+          >
+            <ChessBoard
+              fen={displayedFen}
+              variant={variant}
+              modifiers={modifiers}
+              subMovesLeft={subMovesLeft}
+              orientation={orientation}
+              playerColor={playerColor}
+              isPlayerTurn={isPlayerTurn}
+              isLiveView={isLiveView}
+              isGameOver={Boolean(gameOver)}
+              whitePieceColor={settings.whitePieceColor}
+              blackPieceColor={settings.blackPieceColor}
+              whiteSquareColor={settings.whiteSquareColor}
+              blackSquareColor={settings.blackSquareColor}
+              colorBrightness={settings.colorBrightness}
+              showLegalMoves={settings.showLegalMoves}
+              allowPremoves={!isBotVsBot && settings.allowPremoves}
+              showMoveRatings={settings.showMoveRatings}
+              selectedDropPiece={selectedDropPiece}
+              onClearDropPiece={() => setSelectedDropPiece(null)}
+              lastMove={
+                displayedMove
+                  ? {
+                      from: displayedMove.from,
+                      to: displayedMove.to,
+                      classification: displayedMove.classification,
+                    }
+                  : null
+              }
+              premove={isBotVsBot ? null : premove}
+              onPlayerMove={handlePlayerMove}
+              onSetPremove={handleSetPremove}
+            />
+          </div>
+        </div>
+
+        <GameOverModal
+          gameOver={gameOver}
+          dismissed={gameOverDismissed}
+          matchMode={matchMode}
+          bot={activeBot}
+          whiteBot={whiteBot}
+          blackBot={blackBot}
+          playerColor={playerColor}
+          moves={moves}
+          showMoveRatings={settings.showMoveRatings}
+          onDismiss={() => setGameOverDismissed(true)}
+          onRematch={() =>
+            matchMode === 'bot-vs-bot'
+              ? startBotVsBotMatch(whiteBotId, blackBotId, true, variant)
+              : startHumanMatch(botId, sideChoice, variant)
+          }
+          onChooseOpponent={() => {
+            setGameOverDismissed(true);
+            exitFullscreen();
+            setActiveView('opponents');
+          }}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#161512] text-[#E8E4DC]">
+      {/* Strict 3-Zone Top Bar */}
+      <header className="h-14 border-b border-[#E8E4DC]/10 bg-[#1A1815]/95 backdrop-blur-sm sticky top-0 z-30">
+        <div className="max-w-[1320px] h-full mx-auto px-4 sm:px-6 flex items-center justify-between gap-8">
+          {/* Zone 1: Single-element wordmark */}
+          <button
+            type="button"
+            onClick={() => setActiveView('play')}
+            className="font-display text-lg sm:text-xl font-semibold tracking-tight text-[#F4F0E8] whitespace-nowrap shrink-0 hover:text-[#C69C53] transition-colors"
+          >
+            Grandmaster Arena
+          </button>
+
+          {/* Zone 2: Clean single-line text nav links */}
+          <nav className="flex items-center gap-5 sm:gap-7 text-sm font-medium">
+            <button
+              type="button"
+              onClick={() => setActiveView('play')}
+              className={`py-1 whitespace-nowrap shrink-0 transition-colors border-b-2 ${
+                activeView === 'play'
+                  ? 'text-[#F4F0E8] border-[#C69C53]'
+                  : 'text-[#9C968C] border-transparent hover:text-[#E8E4DC]'
+              }`}
+            >
+              Play
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSetupTab('setup');
+                setActiveView('opponents');
+              }}
+              className={`py-1 whitespace-nowrap shrink-0 transition-colors border-b-2 ${
+                activeView === 'opponents' && setupTab === 'setup'
+                  ? 'text-[#F4F0E8] border-[#C69C53]'
+                  : 'text-[#9C968C] border-transparent hover:text-[#E8E4DC]'
+              }`}
+            >
+              Opponents
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSetupTab('modifiers');
+                setActiveView('opponents');
+              }}
+              className={`py-1 whitespace-nowrap shrink-0 transition-colors border-b-2 flex items-center gap-1.5 ${
+                activeView === 'opponents' && setupTab === 'modifiers'
+                  ? 'text-[#F4F0E8] border-[#C69C53]'
+                  : 'text-[#9C968C] border-transparent hover:text-[#E8E4DC]'
+              }`}
+            >
+              <span>Modifiers</span>
+              {modifiers.length > 0 && (
+                <span className="font-mono-tabular text-[11px] text-[#C69C53]">
+                  ({modifiers.length})
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="py-1 whitespace-nowrap shrink-0 text-[#9C968C] hover:text-[#E8E4DC] border-b-2 border-transparent transition-colors"
+            >
+              Settings
+            </button>
+          </nav>
+
+          {/* Zone 3: Single primary action */}
+          <div className="shrink-0">
+            <button
+              type="button"
+              onClick={restartCurrentMatch}
+              className="px-4 py-1.5 rounded-lg bg-[#C69C53] hover:bg-[#D5AC65] text-[#161512] text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0"
+            >
+              New Game
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <main className="flex-1">
+        {activeView === 'opponents' ? (
+          <BotSelector
+            matchMode={matchMode}
+            variant={variant}
+            modifiers={modifiers}
+            initialTab={setupTab}
+            selectedBotId={botId}
+            whiteBotId={whiteBotId}
+            blackBotId={blackBotId}
+            sideChoice={sideChoice}
+            onChangeMode={handleSelectorModeChange}
+            onSelectVariant={handleSelectorVariantChange}
+            onToggleModifier={handleToggleModifier}
+            onClearModifiers={handleClearModifiers}
+            onSelectBot={setBotId}
+            onSelectWhiteBot={setWhiteBotId}
+            onSelectBlackBot={setBlackBotId}
+            onSelectSide={setSideChoice}
+            onStartHumanMatch={(b, s, v) => startHumanMatch(b, s, v ?? variant, modifiers)}
+            onStartBotVsBotMatch={(w, b, v) => startBotVsBotMatch(w, b, true, v ?? variant, modifiers)}
+          />
+        ) : (
+          <div className="max-w-[1280px] mx-auto px-4 sm:px-6 py-4 sm:py-5 flex flex-col lg:flex-row items-center lg:items-stretch justify-center gap-6">
+            {/* Primary Focal Anchor: Board + Evaluation Bar */}
+            <div className="w-full max-w-[650px] lg:max-w-[min(68vh,640px)] flex flex-col justify-center shrink-0">
+              {renderPlayerStrip(topSide)}
+
+              <div className="flex items-stretch gap-2.5">
+                {settings.showEvalBar && (
+                  <div className="self-stretch">
+                    <EvalBar
+                      evalScore={displayedEval}
+                      orientation={orientation}
+                      gameOverWinner={isLiveView ? gameOver?.winner ?? null : null}
+                      whitePieceColor={settings.whitePieceColor}
+                      blackPieceColor={settings.blackPieceColor}
+                      whiteSquareColor={settings.whiteSquareColor}
+                      blackSquareColor={settings.blackSquareColor}
+                      colorBrightness={settings.colorBrightness}
+                    />
+                  </div>
+                )}
+
+                <div className="flex-1 min-w-0">
+                  <ChessBoard
+                    fen={displayedFen}
+                    variant={variant}
+                    modifiers={modifiers}
+                    subMovesLeft={subMovesLeft}
+                    orientation={orientation}
+                    playerColor={playerColor}
+                    isPlayerTurn={isPlayerTurn}
+                    isLiveView={isLiveView}
+                    isGameOver={Boolean(gameOver)}
+                    whitePieceColor={settings.whitePieceColor}
+                    blackPieceColor={settings.blackPieceColor}
+                    whiteSquareColor={settings.whiteSquareColor}
+                    blackSquareColor={settings.blackSquareColor}
+                    colorBrightness={settings.colorBrightness}
+                    showLegalMoves={settings.showLegalMoves}
+                    allowPremoves={!isBotVsBot && settings.allowPremoves}
+                    showMoveRatings={settings.showMoveRatings}
+                    selectedDropPiece={selectedDropPiece}
+                    onClearDropPiece={() => setSelectedDropPiece(null)}
+                    lastMove={
+                      displayedMove
+                        ? {
+                            from: displayedMove.from,
+                            to: displayedMove.to,
+                            classification: displayedMove.classification,
+                          }
+                        : null
+                    }
+                    premove={isBotVsBot ? null : premove}
+                    onPlayerMove={handlePlayerMove}
+                    onSetPremove={handleSetPremove}
+                  />
+                </div>
+              </div>
+
+              {renderPlayerStrip(bottomSide)}
+            </div>
+
+            {/* Right Match Sidebar */}
+            <aside className="w-full max-w-[650px] lg:w-[370px] xl:w-[400px] flex flex-col rounded-2xl bg-[#1E1C19] border border-[#E8E4DC]/10 overflow-hidden lg:max-h-[calc(min(68vh,640px)+110px)]">
+              {/* Match Mode + Variant + Quick Bot Switcher Header */}
+              <div className="px-4 py-3 border-b border-[#E8E4DC]/10 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[#161512] border border-[#E8E4DC]/10">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (matchMode !== 'human-vs-bot') startHumanMatch(botId, sideChoice, variant);
+                      }}
+                      className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                        !isBotVsBot
+                          ? 'bg-[#2C2823] text-[#F4F0E8]'
+                          : 'text-[#8E887E] hover:text-[#D8D2C5]'
+                      }`}
+                    >
+                      Play vs Bot
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (matchMode !== 'bot-vs-bot') startBotVsBotMatch(whiteBotId, blackBotId, false, variant);
+                      }}
+                      className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                        isBotVsBot
+                          ? 'bg-[#2C2823] text-[#F4F0E8]'
+                          : 'text-[#8E887E] hover:text-[#D8D2C5]'
+                      }`}
+                    >
+                      Bot vs Bot
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSetupTab('modifiers');
+                        setActiveView('opponents');
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap ${
+                        modifiers.length > 0
+                          ? 'bg-[#C69C53]/18 hover:bg-[#C69C53]/28 text-[#E6C37A] border border-[#C69C53]/40'
+                          : 'bg-[#2A2723] hover:bg-[#35312C] text-[#E8E4DC]'
+                      }`}
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-[#C69C53]" />
+                      <span>{modifiers.length > 0 ? `Mods (${modifiers.length})` : 'Mods'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSetupTab('setup');
+                        setActiveView('opponents');
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-[#2A2723] hover:bg-[#35312C] text-xs font-medium text-[#E8E4DC] transition-colors flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Swords className="w-3.5 h-3.5 text-[#C69C53]" />
+                      <span>Bots</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Chess Variant Quick Switcher */}
+                <div>
+                  <label htmlFor="quick-variant-select" className="block text-[11px] text-[#9C968C] mb-1">
+                    Chess Variant
+                  </label>
+                  <select
+                    id="quick-variant-select"
+                    value={variant}
+                    onChange={(e) => handleQuickVariantChange(e.target.value as ChessVariant)}
+                    className="w-full bg-[#26231F] border border-[#E8E4DC]/12 rounded-lg px-2.5 py-1.5 text-xs font-medium text-[#F4F0E8] focus:outline-none focus:ring-2 focus:ring-[#C69C53]"
+                  >
+                    {CHESS_VARIANTS.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.name} — {v.tagline}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {modifiers.length > 0 && (
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-[#C7C0B5] bg-[#24211D] border border-[#E8E4DC]/8 rounded-lg px-2.5 py-1.5">
+                    <span className="truncate">
+                      <span className="text-[#C69C53] font-semibold">Modifiers:</span>{' '}
+                      {modifiers.map((id) => MODIFIER_MAP[id]?.shortName ?? id).join(' · ')}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSetupTab('modifiers');
+                        setActiveView('opponents');
+                      }}
+                      className="text-[#C69C53] hover:text-[#E2BC72] font-medium whitespace-nowrap shrink-0"
+                    >
+                      Edit
+                    </button>
+                  </div>
+                )}
+
+                {isBotVsBot ? (
+                  <div className="space-y-2.5">
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label htmlFor="white-bot-select" className="block text-[11px] text-[#9C968C] mb-1">
+                          White Bot
+                        </label>
+                        <select
+                          id="white-bot-select"
+                          value={whiteBotId}
+                          onChange={(e) => startBotVsBotMatch(e.target.value as BotId, blackBotId, false, variant)}
+                          className="w-full bg-[#26231F] border border-[#E8E4DC]/12 rounded-lg px-2 py-1.5 text-xs font-medium text-[#F4F0E8] focus:outline-none focus:ring-2 focus:ring-[#C69C53]"
+                        >
+                          {botSelectOptions}
+                        </select>
+                      </div>
+                      <div>
+                        <label htmlFor="black-bot-select" className="block text-[11px] text-[#9C968C] mb-1">
+                          Black Bot
+                        </label>
+                        <select
+                          id="black-bot-select"
+                          value={blackBotId}
+                          onChange={(e) => startBotVsBotMatch(whiteBotId, e.target.value as BotId, false, variant)}
+                          className="w-full bg-[#26231F] border border-[#E8E4DC]/12 rounded-lg px-2 py-1.5 text-xs font-medium text-[#F4F0E8] focus:outline-none focus:ring-2 focus:ring-[#C69C53]"
+                        >
+                          {botSelectOptions}
+                        </select>
+                      </div>
+                    </div>
+
+                    {botMatchPaused && moves.length === 0 && !gameOver && (
+                      <button
+                        type="button"
+                        onClick={() => setBotMatchPaused(false)}
+                        className="w-full py-2 px-3 rounded-lg bg-[#81B64C] hover:bg-[#90C55B] text-[#141A0E] text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                        Start Bot Match
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div>
+                    <label htmlFor="quick-bot-select" className="block text-[11px] text-[#9C968C] mb-1">
+                      Active Opponent
+                    </label>
+                    <select
+                      id="quick-bot-select"
+                      value={botId}
+                      onChange={(e) => startHumanMatch(e.target.value as BotId, sideChoice, variant)}
+                      className="w-full bg-[#26231F] border border-[#E8E4DC]/12 rounded-lg px-2.5 py-1.5 text-sm font-medium text-[#F4F0E8] focus:outline-none focus:ring-2 focus:ring-[#C69C53]"
+                    >
+                      {botSelectOptions}
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {/* Live Move Rating Feedback Strip (Expandable to Full Board-Grounded Move Explanation) */}
+              {settings.showMoveRatings && (
+                <div className="border-b border-[#E8E4DC]/10 bg-[#191714]">
+                  {displayedMove?.classification ? (
+                    <div className="px-4 py-3">
+                      <div className="flex items-start gap-3">
+                        <div className="mt-0.5 shrink-0">
+                          <MoveBadge classification={displayedMove.classification} size="lg" />
+                        </div>
+
+                        <div
+                          className="min-w-0 flex-1 cursor-pointer group"
+                          onClick={() => setExplanationExpanded((prev) => !prev)}
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setExplanationExpanded((prev) => !prev);
+                            }
+                          }}
+                          aria-expanded={explanationExpanded}
+                          title={
+                            explanationExpanded
+                              ? 'Collapse move explanation'
+                              : 'Maximize for full move explanation'
+                          }
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-sm font-semibold text-[#F4F0E8] truncate">
+                              {Math.ceil(displayedMove.ply / 2)}
+                              {displayedMove.color === 'w' ? '.' : '…'} {displayedMove.san}{' '}
+                              <span aria-hidden="true">·</span>{' '}
+                              <span style={{ color: CLASSIFICATION_META[displayedMove.classification].color }}>
+                                {CLASSIFICATION_META[displayedMove.classification].label}
+                              </span>
+                            </span>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              {settings.showEvalBar && (
+                                <span className="font-mono-tabular text-xs text-[#9C968C]">
+                                  {formattedEvalText}
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setExplanationExpanded((prev) => !prev);
+                                }}
+                                aria-label={
+                                  explanationExpanded
+                                    ? 'Minimize move explanation'
+                                    : 'Maximize move explanation'
+                                }
+                                title={
+                                  explanationExpanded
+                                    ? 'Minimize explanation'
+                                    : 'Maximize full explanation'
+                                }
+                                className="w-6 h-6 rounded-md bg-[#26231F] group-hover:bg-[#322E28] border border-[#E8E4DC]/12 flex items-center justify-center text-[#C69C53] transition-colors"
+                              >
+                                {explanationExpanded ? (
+                                  <Minimize2 className="w-3.5 h-3.5" />
+                                ) : (
+                                  <Maximize2 className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          </div>
+
+                          {!explanationExpanded ? (
+                            <p className="text-xs text-[#9C968C] mt-0.5 truncate group-hover:text-[#CFC8BC] transition-colors">
+                              {displayedMove.comment ??
+                                CLASSIFICATION_META[displayedMove.classification].description}
+                            </p>
+                          ) : (
+                            <div className="mt-2 space-y-2.5 max-h-52 overflow-y-auto arena-scroll pr-1">
+                              <p className="text-xs sm:text-[13px] text-[#E6E0D6] leading-relaxed">
+                                {displayedMove.detailedExplanation ??
+                                  displayedMove.comment ??
+                                  CLASSIFICATION_META[displayedMove.classification].description}
+                              </p>
+
+                              {(displayedMove.bestMoveSan &&
+                                displayedMove.bestMoveSan !== displayedMove.san &&
+                                !displayedMove.isCheatMove) ||
+                              (displayedMove.pvSan && displayedMove.pvSan.length > 1) ||
+                              displayedMove.evalBefore ? (
+                                <div className="pt-2 border-t border-[#E8E4DC]/10 space-y-1.5 text-[11px]">
+                                  {displayedMove.evalBefore && settings.showEvalBar && (
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="text-[#8A847A]">Evaluation</span>
+                                      <span className="font-mono-tabular text-[#D8D2C5]">
+                                        {formatEvalShort(displayedMove.evalBefore)} →{' '}
+                                        {formatEvalShort(displayedMove.evalAfter)}
+                                      </span>
+                                    </div>
+                                  )}
+
+                                  {displayedMove.bestMoveSan &&
+                                    displayedMove.bestMoveSan !== displayedMove.san &&
+                                    !displayedMove.isCheatMove && (
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="text-[#8A847A]">Engine Best</span>
+                                        <span className="font-mono-tabular font-semibold text-[#81B64C]">
+                                          {displayedMove.bestMoveSan}
+                                        </span>
+                                      </div>
+                                    )}
+
+                                  {displayedMove.pvSan && displayedMove.pvSan.length > 1 && (
+                                    <div className="flex items-start justify-between gap-3">
+                                      <span className="text-[#8A847A] shrink-0">Line</span>
+                                      <span className="font-mono-tabular text-[#B8B1A6] text-right leading-snug">
+                                        {displayedMove.pvSan.slice(0, 7).join(' ')}
+                                      </span>
+                                    </div>
+                                  )}
+                                </div>
+                              ) : null}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="px-4 py-3 min-h-[64px] flex items-center">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-medium text-[#D8D2C5]">
+                          {moves.length === 0
+                            ? `${activeVariant.name} · ${
+                                isBotVsBot
+                                  ? `${whiteBot.name} vs ${blackBot.name}`
+                                  : `${activeBot.name} (${activeBot.eloLabel})`
+                              }`
+                            : 'Evaluating move…'}
+                        </div>
+                        <p className="text-xs text-[#8A847A] mt-0.5 line-clamp-1">
+                          {moves.length === 0
+                            ? variant === 'standard'
+                              ? isBotVsBot
+                                ? botMatchPaused
+                                  ? 'Pick both bots above and press Start Bot Match.'
+                                  : 'Live engine match in progress.'
+                                : activeBot.description
+                              : activeVariant.rulesSummary
+                            : 'Calculating board-specific analysis and move rating.'}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Opening Name / Variant / Coin Flip / Double Turn / Review Bar */}
+              {(currentOpening ||
+                variant !== 'standard' ||
+                modifiers.length > 0 ||
+                coinFlipNotice ||
+                !isLiveView ||
+                gameOver) && (
+                <div className="px-4 py-2 border-b border-[#E8E4DC]/8 bg-[#221F1B] flex items-center justify-between gap-2 text-xs">
+                  <span className="text-[#B8B1A6] truncate">
+                    {gameOver
+                      ? gameOver.headline
+                      : coinFlipNotice
+                        ? coinFlipNotice
+                        : modifiers.includes('double-move') && isLiveView
+                          ? `${liveTurn === 'w' ? 'White' : 'Black'} · Move ${3 - subMovesLeft} of 2`
+                          : currentOpening ?? activeVariant.name}
+                  </span>
+                  {!isLiveView && (
+                    <button
+                      type="button"
+                      onClick={() => setViewPly(null)}
+                      className="text-[#C69C53] hover:text-[#DDB46B] font-medium whitespace-nowrap shrink-0"
+                    >
+                      Back to live
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Scrollable Algebraic Move List */}
+              <div className="flex-1 min-h-[160px] overflow-y-auto arena-scroll px-2 py-2">
+                {moveRows.length === 0 ? (
+                  <div className="h-full flex flex-col items-center justify-center text-center px-5 py-6">
+                    <p className="text-sm font-medium text-[#B8B1A6]">
+                      {isBotVsBot
+                        ? botMatchPaused
+                          ? `${whiteBot.name} vs ${blackBot.name}`
+                          : `${whiteBot.name} is opening as White`
+                        : playerColor === 'w'
+                          ? `Your move as White (${activeVariant.shortName})`
+                          : `${activeBot.name} plays first as White`}
+                    </p>
+                    <p className="text-xs text-[#7D776E] mt-1.5 leading-relaxed">
+                      {variant === 'tinyhouse'
+                        ? '4×4 board: Wazir steps 1 orthogonal, Fers steps 1 diagonal, Horse leaps an L-shape (blockable). Click captured pieces in your reserve to drop them. Stalemate wins!'
+                        : variant === 'echo'
+                          ? 'Echo Chess: whenever a non-King piece makes a capture, it transforms into the piece it just took.'
+                          : variant === 'fischer'
+                            ? 'Fischer 960: click your King then click your castling Rook (or g/c square) to castle.'
+                            : isBotVsBot
+                              ? botMatchPaused
+                                ? 'Choose your variant and both bots, then click Start Bot Match.'
+                                : 'Watch both bots play automatically, or enter Fullscreen for a pure board view.'
+                              : `Click or drag any piece to play.${
+                                  settings.allowPremoves ? ' Queue premoves during the bot’s turn.' : ''
+                                }`}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-0.5">
+                    {moveRows.map((row) => {
+                      const whiteSelected =
+                        row.white &&
+                        ((isLiveView && row.white.ply === moves.length) || viewPly === row.white.ply);
+                      const blackSelected =
+                        row.black &&
+                        ((isLiveView && row.black.ply === moves.length) || viewPly === row.black.ply);
+
+                      return (
+                        <div
+                          key={row.num}
+                          className="grid grid-cols-[36px_1fr_1fr] items-center text-sm rounded-md odd:bg-[#23201C]/50"
+                        >
+                          <span className="font-mono-tabular text-xs text-[#7D776E] pl-2.5 py-1.5 select-none">
+                            {row.num}.
+                          </span>
+
+                          {row.white ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setViewPly(row.white!.ply === moves.length ? null : row.white!.ply)
+                              }
+                              className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded text-left transition-colors ${
+                                whiteSelected
+                                  ? 'bg-[#C69C53]/22 text-[#F5F2EB] font-semibold'
+                                  : 'text-[#DCD6CA] hover:bg-[#2C2823]'
+                              }`}
+                            >
+                              <span className="font-mono-tabular text-xs sm:text-[13px]">{row.white.san}</span>
+                              {settings.showMoveRatings && row.white.classification && (
+                                <MoveBadge classification={row.white.classification} size="inline" />
+                              )}
+                            </button>
+                          ) : (
+                            <div />
+                          )}
+
+                          {row.black ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setViewPly(row.black!.ply === moves.length ? null : row.black!.ply)
+                              }
+                              className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded text-left transition-colors ${
+                                blackSelected
+                                  ? 'bg-[#C69C53]/22 text-[#F5F2EB] font-semibold'
+                                  : 'text-[#DCD6CA] hover:bg-[#2C2823]'
+                              }`}
+                            >
+                              <span className="font-mono-tabular text-xs sm:text-[13px]">{row.black.san}</span>
+                              {settings.showMoveRatings && row.black.classification && (
+                                <MoveBadge classification={row.black.classification} size="inline" />
+                              )}
+                            </button>
+                          ) : (
+                            <div />
+                          )}
+                        </div>
+                      );
+                    })}
+                    <div ref={moveListEndRef} />
+                  </div>
+                )}
+              </div>
+
+              {/* Move History Step Controls */}
+              <div className="px-3 py-2 border-t border-[#E8E4DC]/8 bg-[#1A1815] flex items-center justify-between gap-1">
+                <button
+                  type="button"
+                  disabled={moves.length === 0 || viewPly === 0}
+                  onClick={() => setViewPly(0)}
+                  aria-label="First position"
+                  className="flex-1 h-8 rounded-md flex items-center justify-center text-[#B8B1A6] hover:bg-[#2A2723] hover:text-[#F4F0E8] disabled:opacity-30 transition-colors"
+                >
+                  <ChevronFirst className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  disabled={moves.length === 0 || viewPly === 0}
+                  onClick={() =>
+                    setViewPly((prev) =>
+                      prev === null ? Math.max(0, moves.length - 1) : Math.max(0, prev - 1),
+                    )
+                  }
+                  aria-label="Previous move"
+                  className="flex-1 h-8 rounded-md flex items-center justify-center text-[#B8B1A6] hover:bg-[#2A2723] hover:text-[#F4F0E8] disabled:opacity-30 transition-colors"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  disabled={isLiveView}
+                  onClick={() =>
+                    setViewPly((prev) => {
+                      if (prev === null || prev + 1 >= moves.length) return null;
+                      return prev + 1;
+                    })
+                  }
+                  aria-label="Next move"
+                  className="flex-1 h-8 rounded-md flex items-center justify-center text-[#B8B1A6] hover:bg-[#2A2723] hover:text-[#F4F0E8] disabled:opacity-30 transition-colors"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  disabled={isLiveView}
+                  onClick={() => setViewPly(null)}
+                  aria-label="Latest move"
+                  className="flex-1 h-8 rounded-md flex items-center justify-center text-[#B8B1A6] hover:bg-[#2A2723] hover:text-[#F4F0E8] disabled:opacity-30 transition-colors"
+                >
+                  <ChevronLast className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Match Action Controls */}
+              <div className="p-3 border-t border-[#E8E4DC]/10 bg-[#1B1916] grid grid-cols-5 gap-1.5">
+                {isBotVsBot ? (
+                  <button
+                    type="button"
+                    disabled={Boolean(gameOver)}
+                    onClick={() => setBotMatchPaused((prev) => !prev)}
+                    className="py-2 px-1.5 rounded-lg bg-[#26231F] hover:bg-[#312D28] disabled:opacity-35 text-[11px] font-medium text-[#E8E4DC] flex flex-col items-center gap-1 transition-colors whitespace-nowrap"
+                  >
+                    {botMatchPaused ? (
+                      <Play className="w-4 h-4 text-[#81B64C]" />
+                    ) : (
+                      <Pause className="w-4 h-4 text-[#C69C53]" />
+                    )}
+                    {botMatchPaused ? (moves.length === 0 ? 'Start' : 'Resume') : 'Pause'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleUndo}
+                    disabled={moves.length === 0}
+                    className="py-2 px-1.5 rounded-lg bg-[#26231F] hover:bg-[#312D28] disabled:opacity-35 text-[11px] font-medium text-[#E8E4DC] flex flex-col items-center gap-1 transition-colors whitespace-nowrap"
+                  >
+                    <Undo2 className="w-4 h-4 text-[#B8B1A6]" />
+                    Undo
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setOrientation((prev) => (prev === 'w' ? 'b' : 'w'))}
+                  className="py-2 px-1.5 rounded-lg bg-[#26231F] hover:bg-[#312D28] text-[11px] font-medium text-[#E8E4DC] flex flex-col items-center gap-1 transition-colors whitespace-nowrap"
+                >
+                  <FlipVertical2 className="w-4 h-4 text-[#B8B1A6]" />
+                  Flip
+                </button>
+
+                <button
+                  type="button"
+                  onClick={enterFullscreen}
+                  className="py-2 px-1.5 rounded-lg bg-[#26231F] hover:bg-[#312D28] text-[11px] font-medium text-[#E8E4DC] flex flex-col items-center gap-1 transition-colors whitespace-nowrap"
+                >
+                  <Maximize2 className="w-4 h-4 text-[#C69C53]" />
+                  Full
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(true)}
+                  className="py-2 px-1.5 rounded-lg bg-[#26231F] hover:bg-[#312D28] text-[11px] font-medium text-[#E8E4DC] flex flex-col items-center gap-1 transition-colors whitespace-nowrap"
+                >
+                  <Settings className="w-4 h-4 text-[#B8B1A6]" />
+                  Settings
+                </button>
+
+                {gameOver || isBotVsBot ? (
+                  <button
+                    type="button"
+                    onClick={restartCurrentMatch}
+                    className="py-2 px-1.5 rounded-lg bg-[#81B64C] hover:bg-[#90C55B] text-[11px] font-semibold text-[#141A0E] flex flex-col items-center gap-1 transition-colors whitespace-nowrap"
+                  >
+                    <RotateCcw className="w-4 h-4" />
+                    Restart
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleResign}
+                    disabled={moves.length === 0}
+                    className="py-2 px-1.5 rounded-lg bg-[#26231F] hover:bg-[#3A2524] disabled:opacity-35 text-[11px] font-medium text-[#E08982] flex flex-col items-center gap-1 transition-colors whitespace-nowrap"
+                  >
+                    <Flag className="w-4 h-4" />
+                    Resign
+                  </button>
+                )}
+              </div>
+            </aside>
+          </div>
+        )}
+      </main>
+
+      {/* Settings Modal */}
+      <SettingsModal
+        isOpen={settingsOpen}
+        settings={settings}
+        onUpdate={updateSettings}
+        onClose={() => setSettingsOpen(false)}
+      />
+
+      {/* End-of-Game Summary Modal */}
+      <GameOverModal
+        gameOver={gameOver}
+        dismissed={gameOverDismissed}
+        matchMode={matchMode}
+        bot={activeBot}
+        whiteBot={whiteBot}
+        blackBot={blackBot}
+        playerColor={playerColor}
+        moves={moves}
+        showMoveRatings={settings.showMoveRatings}
+        onDismiss={() => setGameOverDismissed(true)}
+        onRematch={() =>
+          matchMode === 'bot-vs-bot'
+            ? startBotVsBotMatch(whiteBotId, blackBotId, true, variant)
+            : startHumanMatch(botId, sideChoice, variant)
+        }
+        onChooseOpponent={() => {
+          setGameOverDismissed(true);
+          setActiveView('opponents');
+        }}
+      />
+    </div>
+  );
+}
