@@ -16,13 +16,22 @@ const SIZE_CLASSES = {
 export function BotAvatar({ bot, size = 'md' }: BotAvatarProps) {
   const [imgFailed, setImgFailed] = useState(false);
 
-  if (bot.avatarImage && !imgFailed) {
+  const baseUrl = import.meta.env.BASE_URL.endsWith('/')
+    ? import.meta.env.BASE_URL
+    : `${import.meta.env.BASE_URL}/`;
+  const resolvedAvatarSrc = bot.avatarImage
+    ? bot.avatarImage.startsWith('/')
+      ? `${baseUrl}${bot.avatarImage.slice(1)}`
+      : bot.avatarImage
+    : undefined;
+
+  if (resolvedAvatarSrc && !imgFailed) {
     return (
       <div
         className={`${SIZE_CLASSES[size]} relative overflow-hidden shrink-0 bg-[#25221E] border border-[#E8E4DC]/12`}
       >
         <img
-          src={bot.avatarImage}
+          src={resolvedAvatarSrc}
           alt={`${bot.name} portrait`}
           referrerPolicy="no-referrer"
           onError={() => setImgFailed(true)}
