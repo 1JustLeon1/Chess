@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { BOT_MAP, BOT_PROFILES, CLASSIFICATION_META } from './data/bots';
+import { FOURWAY_SEATS, FOURWAY_SEAT_MAP, getFourWayPiecePalette } from './data/colors';
 import {
   MODIFIER_MAP,
   sanitizeModifiersForVariant,
@@ -36,6 +37,7 @@ import {
   computeVariantMaterial,
   evaluateVariantGameOver,
   findMatchingLegalUci,
+  getFourWayTurnFromFen,
   getTurnFromFen,
   parseVariantBoard,
 } from './engine/gameSession';
@@ -50,8 +52,12 @@ import type {
   BoardSquare,
   BotId,
   BotMoveResponse,
+  BotProfile,
   ChessVariant,
   EvalScore,
+  FourWayColor,
+  FourWaySeatBots,
+  FourWaySideChoice,
   GameModifierId,
   GameOverState,
   GameSettings,
@@ -92,6 +98,22 @@ const DROP_PIECE_LABEL: Record<string, string> = {
   f: 'Fers',
   p: 'Pawn',
 };
+
+const DEFAULT_FOURWAY_BOTS: FourWaySeatBots = {
+  w: 'mr-brilliant',
+  l: 'stockfish',
+  b: 'the-sinister',
+  d: 'elo-2000',
+};
+
+const FOURWAY_CW_ORDER: FourWayColor[] = ['w', 'l', 'b', 'd'];
+
+function initialEvalForVariant(v: ChessVariant): EvalScore {
+  if (v === 'fourway') {
+    return { cp: 0, mate: null, fourWayShares: { w: 25, l: 25, b: 25, d: 25 } };
+  }
+  return { cp: v === 'tinyhouse' ? 0 : 15, mate: null };
+}
 
 function computeBotDelayMs(delaySec: number, jitterRatio: number): number {
   if (delaySec <= 0) return 0;
@@ -174,6 +196,10 @@ export default function App() {
   const [botId, setBotId] = useState<BotId>('elo-1000');
   const [whiteBotId, setWhiteBotId] = useState<BotId>('mr-brilliant');
   const [blackBotId, setBlackBotId] = useState<BotId>('the-sinister');
+  const [fourWayBots, setFourWayBots] = useState<FourWaySeatBots>(DEFAULT_FOURWAY_BOTS);
+  const [fourWaySideChoice, setFourWaySideChoice] = useState<FourWaySideChoice>('w');
+  const [fourWayPlayerColor, setFourWayPlayerColor] = useState<FourWayColor>('w');
+  const [fourWayOrientation, setFourWayOrientation] = useState<FourWayColor>('w');
   const [botMatchPaused, setBotMatchPaused] = useState(false);
   const [sideChoice, setSideChoice] = useState<PlaySideChoice>('w');
   const [playerColor, setPlayerColor] = useState<Color>('w');
@@ -258,6 +284,15 @@ export default function App() {
   const activeBot = resolveBotProfile(botId);
   const whiteBot = resolveBotProfile(whiteBotId);
   const blackBot = resolveBotProfile(blackBotId);
+  const fourWayBotProfiles = useMemo<Record<FourWayColor, BotProfile>>(
+    () => ({
+      w: resolveBotProfile(fourWayBots.w),
+      l: resolveBotProfile(fourWayBots.l),
+      b: resolveBotProfile(fourWayBots.b),
+      d: resolveBotProfile(fourWayBots.d),
+    }),
+    [fourWayBots, resolveBotProfile],
+  );
   const activeVariant = VARIANT_MAP[variant];
 
   const clearBotTimer = useCallback(() => {
@@ -410,7 +445,15 @@ export default function App() {
       const activeModifiers = modifiersRef.current;
       const currentSubMoves = subMovesLeftRef.current;
       const fenBefore = liveFenRef.current;
-      const moverColor = getTurnFromFen(fenBefore);
+      const isFourWay = currentVariant === 'fourway';
+      const moverFwColor: FourWayColor | undefined = isFourWay
+        ? getFourWayTurnFromFen(fenBefore)
+        : undefined;
+      const moverColor: Color = isFourWay
+        ? moverFwColor === 'w' || moverFwColor === 'l'
+          ? 'w'
+          : 'b'
+        : getTurnFromFen(fenBefore);
       const historyFens = [initialFenRef.current, ...movesRef.current.map((m) => m.fenAfter)];
 
       const applied = applyVariantMoveByUci(
@@ -422,7 +465,14 @@ export default function App() {
       );
       if (!applied) return false;
 
-      const { fenAfter, move, inCheckAfter, nextSubMovesLeft, coinFlipExtraTurn } = applied;
+      const {
+        fenAfter,
+        move,
+        inCheckAfter,
+        nextSubMovesLeft,
+        coinFlipExtraTurn,
+        eliminatedPlayers,
+      } = applied;
       const ply = movesRef.current.length + 1;
       const openingName =
         currentVariant === 'standard' && activeModifiers.length === 0
@@ -440,6 +490,8 @@ export default function App() {
         from: move.isDrop ? move.to : move.from,
         to: move.to,
         color: moverColor,
+        fourWayColor: moverFwColor,
+        eliminatedPlayers,
         piece: move.piece,
         captured: move.captured,
         promotion: move.promotion,
@@ -547,7 +599,15 @@ export default function App() {
       const currentVariant = variantRef.current;
       const activeModifiers = modifiersRef.current;
       const fenBefore = liveFenRef.current;
-      const moverColor = getTurnFromFen(fenBefore);
+      const isFourWay = currentVariant === 'fourway';
+      const moverFwColor: FourWayColor | undefined = isFourWay
+        ? getFourWayTurnFromFen(fenBefore)
+        : undefined;
+      const moverColor: Color = isFourWay
+        ? moverFwColor === 'w' || moverFwColor === 'l'
+          ? 'w'
+          : 'b'
+        : getTurnFromFen(fenBefore);
       const evalBefore = evalScoreRef.current;
       const historyFens = [initialFenRef.current, ...movesRef.current.map((m) => m.fenAfter)];
 
@@ -577,6 +637,7 @@ export default function App() {
         from: cheat.from,
         to: cheat.to,
         color: moverColor,
+        fourWayColor: moverFwColor,
         piece: cheat.piece,
         fenBefore,
         fenAfter: cheat.fenAfter,
@@ -620,17 +681,31 @@ export default function App() {
       return;
     }
 
-    const turn = getTurnFromFen(liveFenRef.current);
+    const isFourWay = variantRef.current === 'fourway';
 
     let botToMove: BotId | null = null;
-    if (matchMode === 'bot-vs-bot') {
-      if (botMatchPaused || activeView !== 'play') {
-        setBotThinking(false);
-        return;
+    if (isFourWay) {
+      const fwTurn = getFourWayTurnFromFen(liveFenRef.current);
+      if (matchMode === 'bot-vs-bot') {
+        if (botMatchPaused || activeView !== 'play') {
+          setBotThinking(false);
+          return;
+        }
+        botToMove = fourWayBots[fwTurn];
+      } else if (fwTurn !== fourWayPlayerColor) {
+        botToMove = fourWayBots[fwTurn];
       }
-      botToMove = turn === 'w' ? whiteBotId : blackBotId;
-    } else if (turn !== playerColor) {
-      botToMove = botId;
+    } else {
+      const turn = getTurnFromFen(liveFenRef.current);
+      if (matchMode === 'bot-vs-bot') {
+        if (botMatchPaused || activeView !== 'play') {
+          setBotThinking(false);
+          return;
+        }
+        botToMove = turn === 'w' ? whiteBotId : blackBotId;
+      } else if (turn !== playerColor) {
+        botToMove = botId;
+      }
     }
 
     if (!botToMove) {
@@ -678,8 +753,12 @@ export default function App() {
           }
 
           // Execute queued premove only if it is actually the human player's turn now
-          // (respects Double Turn 2nd moves and Coin Flip extra bot turns!)
-          if (matchMode === 'human-vs-bot' && getTurnFromFen(liveFenRef.current) === playerColor) {
+          // (respects Double Turn 2nd moves, Coin Flip extra bot turns, and 4-Way turn order!)
+          const isHumanTurnNow =
+            variantRef.current === 'fourway'
+              ? getFourWayTurnFromFen(liveFenRef.current) === fourWayPlayerColor
+              : getTurnFromFen(liveFenRef.current) === playerColor;
+          if (matchMode === 'human-vs-bot' && isHumanTurnNow) {
             const queued = premoveRef.current;
             const curVisited = [initialFenRef.current, ...movesRef.current.map((m) => m.fenAfter)];
             if (
@@ -693,7 +772,11 @@ export default function App() {
             ) {
               window.setTimeout(() => {
                 if (sessionRef.current !== currentSession) return;
-                if (getTurnFromFen(liveFenRef.current) !== playerColor) return;
+                const stillHumanTurn =
+                  variantRef.current === 'fourway'
+                    ? getFourWayTurnFromFen(liveFenRef.current) === fourWayPlayerColor
+                    : getTurnFromFen(liveFenRef.current) === playerColor;
+                if (!stillHumanTurn) return;
                 const pm = premoveRef.current;
                 setPremove(null);
                 if (!pm) return;
@@ -732,9 +815,11 @@ export default function App() {
     activeView,
     matchMode,
     playerColor,
+    fourWayPlayerColor,
     botId,
     whiteBotId,
     blackBotId,
+    fourWayBots,
     botMatchPaused,
     gameOver,
     commitMove,
@@ -777,19 +862,121 @@ export default function App() {
       setSideChoice(targetSide);
       setPlayerColor(resolvedColor);
       setOrientation(resolvedColor);
+      if (targetVariant === 'fourway') {
+        const resolvedFw: FourWayColor =
+          fourWaySideChoice === 'random'
+            ? FOURWAY_CW_ORDER[Math.floor(Math.random() * 4)]
+            : fourWaySideChoice;
+        setFourWayPlayerColor(resolvedFw);
+        setFourWayOrientation(resolvedFw);
+      }
       setInitialFen(freshFen);
       setLiveFen(freshFen);
       setMoves([]);
       setViewPly(null);
       setSelectedDropPiece(null);
-      setEvalScore({ cp: targetVariant === 'tinyhouse' ? 0 : 15, mate: null });
+      setEvalScore(initialEvalForVariant(targetVariant));
       setBotThinking(false);
       setPremove(null);
       setGameOver(null);
       setGameOverDismissed(false);
       setActiveView('play');
     },
-    [botId, sideChoice, variant, clearBotTimer],
+    [botId, sideChoice, variant, fourWaySideChoice, clearBotTimer],
+  );
+
+  const startFourWayHumanMatch = useCallback(
+    (
+      targetBots: FourWaySeatBots = fourWayBots,
+      targetSide: FourWaySideChoice = fourWaySideChoice,
+      targetModifiers: GameModifierId[] = modifiersRef.current,
+    ) => {
+      clearBotTimer();
+      sessionRef.current += 1;
+      engineClient.reset().catch(() => {});
+
+      const sanitizedMods = sanitizeModifiersForVariant(targetModifiers, 'fourway');
+      const startSubMoves = initialSubMovesFor(sanitizedMods);
+      const freshFen = createInitialFenForVariant('fourway');
+      const resolvedSeat: FourWayColor =
+        targetSide === 'random'
+          ? FOURWAY_CW_ORDER[Math.floor(Math.random() * 4)]
+          : targetSide;
+
+      variantRef.current = 'fourway';
+      modifiersRef.current = sanitizedMods;
+      subMovesLeftRef.current = startSubMoves;
+      initialFenRef.current = freshFen;
+      liveFenRef.current = freshFen;
+      movesRef.current = [];
+
+      setVariant('fourway');
+      setModifiers(sanitizedMods);
+      setSubMovesLeft(startSubMoves);
+      setCoinFlipNotice(null);
+      setMatchMode('human-vs-bot');
+      setBotMatchPaused(false);
+      setFourWayBots(targetBots);
+      setFourWaySideChoice(targetSide);
+      setFourWayPlayerColor(resolvedSeat);
+      setFourWayOrientation(resolvedSeat);
+      setInitialFen(freshFen);
+      setLiveFen(freshFen);
+      setMoves([]);
+      setViewPly(null);
+      setSelectedDropPiece(null);
+      setEvalScore(initialEvalForVariant('fourway'));
+      setBotThinking(false);
+      setPremove(null);
+      setGameOver(null);
+      setGameOverDismissed(false);
+      setActiveView('play');
+    },
+    [fourWayBots, fourWaySideChoice, clearBotTimer],
+  );
+
+  const startFourWayBotMatch = useCallback(
+    (
+      targetBots: FourWaySeatBots = fourWayBots,
+      autoStart = false,
+      targetModifiers: GameModifierId[] = modifiersRef.current,
+    ) => {
+      clearBotTimer();
+      sessionRef.current += 1;
+      engineClient.reset().catch(() => {});
+
+      const sanitizedMods = sanitizeModifiersForVariant(targetModifiers, 'fourway');
+      const startSubMoves = initialSubMovesFor(sanitizedMods);
+      const freshFen = createInitialFenForVariant('fourway');
+
+      variantRef.current = 'fourway';
+      modifiersRef.current = sanitizedMods;
+      subMovesLeftRef.current = startSubMoves;
+      initialFenRef.current = freshFen;
+      liveFenRef.current = freshFen;
+      movesRef.current = [];
+
+      setVariant('fourway');
+      setModifiers(sanitizedMods);
+      setSubMovesLeft(startSubMoves);
+      setCoinFlipNotice(null);
+      setMatchMode('bot-vs-bot');
+      setFourWayBots(targetBots);
+      setBotMatchPaused(!autoStart);
+      setFourWayOrientation('w');
+      setInitialFen(freshFen);
+      setLiveFen(freshFen);
+      setMoves([]);
+      setViewPly(null);
+      setSelectedDropPiece(null);
+      setEvalScore(initialEvalForVariant('fourway'));
+      setBotThinking(false);
+      setPremove(null);
+      setGameOver(null);
+      setGameOverDismissed(false);
+      setActiveView('play');
+    },
+    [fourWayBots, clearBotTimer],
   );
 
   const startBotVsBotMatch = useCallback(
@@ -823,12 +1010,15 @@ export default function App() {
       setBlackBotId(bBot);
       setBotMatchPaused(!autoStart);
       setOrientation('w');
+      if (targetVariant === 'fourway') {
+        setFourWayOrientation('w');
+      }
       setInitialFen(freshFen);
       setLiveFen(freshFen);
       setMoves([]);
       setViewPly(null);
       setSelectedDropPiece(null);
-      setEvalScore({ cp: targetVariant === 'tinyhouse' ? 0 : 15, mate: null });
+      setEvalScore(initialEvalForVariant(targetVariant));
       setBotThinking(false);
       setPremove(null);
       setGameOver(null);
@@ -875,7 +1065,7 @@ export default function App() {
         setMoves([]);
         setViewPly(null);
         setSelectedDropPiece(null);
-        setEvalScore({ cp: nextVariant === 'tinyhouse' ? 0 : 15, mate: null });
+        setEvalScore(initialEvalForVariant(nextVariant));
         setBotThinking(false);
         setPremove(null);
         setGameOver(null);
@@ -915,31 +1105,75 @@ export default function App() {
   const handleQuickVariantChange = useCallback(
     (nextVariant: ChessVariant) => {
       const cleanedMods = sanitizeModifiersForVariant(modifiersRef.current, nextVariant);
+      if (nextVariant === 'fourway') {
+        if (matchMode === 'bot-vs-bot') {
+          startFourWayBotMatch(fourWayBots, false, cleanedMods);
+        } else {
+          startFourWayHumanMatch(fourWayBots, fourWaySideChoice, cleanedMods);
+        }
+        return;
+      }
       if (matchMode === 'bot-vs-bot') {
         startBotVsBotMatch(whiteBotId, blackBotId, false, nextVariant, cleanedMods);
       } else {
         startHumanMatch(botId, sideChoice, nextVariant, cleanedMods);
       }
     },
-    [matchMode, whiteBotId, blackBotId, botId, sideChoice, startBotVsBotMatch, startHumanMatch],
+    [
+      matchMode,
+      whiteBotId,
+      blackBotId,
+      botId,
+      sideChoice,
+      fourWayBots,
+      fourWaySideChoice,
+      startBotVsBotMatch,
+      startHumanMatch,
+      startFourWayBotMatch,
+      startFourWayHumanMatch,
+    ],
   );
 
   const restartCurrentMatch = useCallback(() => {
+    if (variant === 'fourway') {
+      if (matchMode === 'bot-vs-bot') {
+        startFourWayBotMatch(fourWayBots, false, modifiersRef.current);
+      } else {
+        startFourWayHumanMatch(fourWayBots, fourWaySideChoice, modifiersRef.current);
+      }
+      return;
+    }
     if (matchMode === 'bot-vs-bot') {
       startBotVsBotMatch(whiteBotId, blackBotId, false, variant, modifiersRef.current);
     } else {
       startHumanMatch(botId, sideChoice, variant, modifiersRef.current);
     }
-  }, [matchMode, whiteBotId, blackBotId, botId, sideChoice, variant, startBotVsBotMatch, startHumanMatch]);
+  }, [
+    matchMode,
+    whiteBotId,
+    blackBotId,
+    botId,
+    sideChoice,
+    variant,
+    fourWayBots,
+    fourWaySideChoice,
+    startBotVsBotMatch,
+    startHumanMatch,
+    startFourWayBotMatch,
+    startFourWayHumanMatch,
+  ]);
 
   const handlePlayerMove = useCallback(
     (from: BoardSquare, to: BoardSquare, promotion?: AnyPieceSymbol) => {
-      if (matchMode !== 'human-vs-bot' || gameOver || getTurnFromFen(liveFenRef.current) !== playerColor) {
-        return;
-      }
+      if (matchMode !== 'human-vs-bot' || gameOver) return;
+      const isTurn =
+        variantRef.current === 'fourway'
+          ? getFourWayTurnFromFen(liveFenRef.current) === fourWayPlayerColor
+          : getTurnFromFen(liveFenRef.current) === playerColor;
+      if (!isTurn) return;
       commitMove(from, to, promotion);
     },
-    [matchMode, gameOver, playerColor, commitMove],
+    [matchMode, gameOver, playerColor, fourWayPlayerColor, commitMove],
   );
 
   const handleSetPremove = useCallback((pm: Premove | null) => {
@@ -961,17 +1195,20 @@ export default function App() {
     setGameOver(null);
     setGameOverDismissed(false);
 
-    // Undo cleanly even across Double Turn or Coin Flip multi-move streaks:
-    // If last move was by the player, undo just that 1 ply; if last moves were by the bot,
-    // unwind all trailing bot moves plus the player's move right before them.
+    // Undo cleanly across 4-Way multi-bot cycles, Double Turn, or Coin Flip streaks:
+    const isHumanMove = (m: MoveRecord) =>
+      variantRef.current === 'fourway'
+        ? m.fourWayColor === fourWayPlayerColor
+        : m.color === playerColor;
+
     let newLen = totalPlies;
-    if (movesRef.current[newLen - 1].color === playerColor) {
+    if (isHumanMove(movesRef.current[newLen - 1])) {
       newLen -= 1;
     } else {
-      while (newLen > 0 && movesRef.current[newLen - 1].color !== playerColor) {
+      while (newLen > 0 && !isHumanMove(movesRef.current[newLen - 1])) {
         newLen -= 1;
       }
-      if (newLen > 0 && movesRef.current[newLen - 1].color === playerColor) {
+      if (newLen > 0 && isHumanMove(movesRef.current[newLen - 1])) {
         newLen -= 1;
       }
     }
@@ -990,12 +1227,10 @@ export default function App() {
     setSubMovesLeft(targetSubMoves);
     setMoves(sliced);
     setEvalScore(
-      newLen > 0
-        ? sliced[newLen - 1].evalAfter
-        : { cp: variantRef.current === 'tinyhouse' ? 0 : 15, mate: null },
+      newLen > 0 ? sliced[newLen - 1].evalAfter : initialEvalForVariant(variantRef.current),
     );
     setViewPly(null);
-  }, [matchMode, playerColor, clearBotTimer]);
+  }, [matchMode, playerColor, fourWayPlayerColor, clearBotTimer]);
 
   const handleResign = useCallback(() => {
     if (matchMode !== 'human-vs-bot' || gameOver) return;
@@ -1004,8 +1239,36 @@ export default function App() {
     setBotThinking(false);
     setPremove(null);
     setSelectedDropPiece(null);
-    const winner: Color = playerColor === 'w' ? 'b' : 'w';
     soundEngine.play('gameOver');
+
+    if (variantRef.current === 'fourway') {
+      const parsed = parseVariantBoard(liveFenRef.current, 'fourway', modifiersRef.current);
+      const scores = parsed.fourWayScores ?? { w: 0, l: 0, b: 0, d: 0 };
+      const elim = parsed.fourWayEliminated ?? { w: false, l: false, b: false, d: false };
+      const standings = FOURWAY_CW_ORDER.map((c) => ({
+        color: c,
+        score: scores[c] ?? 0,
+        alive: c === fourWayPlayerColor ? false : !elim[c],
+      }))
+        .sort((a, b) => {
+          if (a.alive !== b.alive) return a.alive ? -1 : 1;
+          return b.score - a.score;
+        })
+        .map((entry, idx) => ({ ...entry, rank: idx + 1 }));
+      const topWinner = standings[0]?.color ?? 'b';
+      setGameOver({
+        winner: topWinner === 'w' || topWinner === 'l' ? 'w' : 'b',
+        fourWayWinner: topWinner,
+        fourWayStandings: standings,
+        reason: 'resignation',
+        headline: `${FOURWAY_SEAT_MAP[topWinner].label} wins (You resigned)`,
+        detail: `You resigned as ${FOURWAY_SEAT_MAP[fourWayPlayerColor].label}.`,
+      });
+      setGameOverDismissed(false);
+      return;
+    }
+
+    const winner: Color = playerColor === 'w' ? 'b' : 'w';
     setGameOver({
       winner,
       reason: 'resignation',
@@ -1013,7 +1276,7 @@ export default function App() {
       detail: 'You resigned the match.',
     });
     setGameOverDismissed(false);
-  }, [matchMode, gameOver, playerColor, clearBotTimer]);
+  }, [matchMode, gameOver, playerColor, fourWayPlayerColor, clearBotTimer]);
 
   // Keyboard shortcuts (Escape exits fullscreen, ArrowLeft/ArrowRight browse history)
   useEffect(() => {
@@ -1059,7 +1322,7 @@ export default function App() {
 
   const displayedEval = useMemo<EvalScore>(() => {
     if (isLiveView) return evalScore;
-    if (viewPly === 0) return { cp: variant === 'tinyhouse' ? 0 : 15, mate: null };
+    if (viewPly === 0) return initialEvalForVariant(variant);
     return moves[viewPly - 1]?.evalAfter ?? evalScore;
   }, [isLiveView, evalScore, viewPly, moves, variant]);
 
@@ -1067,6 +1330,16 @@ export default function App() {
     () => computeVariantMaterial(displayedFen, variant, modifiers),
     [displayedFen, variant, modifiers],
   );
+
+  const fourWayBoardMeta = useMemo(() => {
+    if (variant !== 'fourway') return null;
+    const parsed = parseVariantBoard(displayedFen, 'fourway', modifiers);
+    return {
+      turn: parsed.fourWayTurn ?? 'w',
+      eliminated: parsed.fourWayEliminated ?? { w: false, l: false, b: false, d: false },
+      scores: parsed.fourWayScores ?? { w: 0, l: 0, b: 0, d: 0 },
+    };
+  }, [displayedFen, variant, modifiers]);
 
   const currentOpening = useMemo(() => {
     if (variant !== 'standard' || modifiers.length > 0) return null;
@@ -1094,12 +1367,123 @@ export default function App() {
     return rows;
   }, [moves]);
 
+  const isFourWay = variant === 'fourway';
   const isBotVsBot = matchMode === 'bot-vs-bot';
   const liveTurn = getTurnFromFen(liveFen);
-  const isPlayerTurn = !isBotVsBot && !gameOver && liveTurn === playerColor;
+  const liveFwTurn: FourWayColor = isFourWay ? getFourWayTurnFromFen(liveFen) : 'w';
+  const isPlayerTurn = isFourWay
+    ? !isBotVsBot && !gameOver && liveFwTurn === fourWayPlayerColor
+    : !isBotVsBot && !gameOver && liveTurn === playerColor;
   const botColor: Color = playerColor === 'w' ? 'b' : 'w';
   const topSide: Color = orientation === 'w' ? 'b' : 'w';
   const bottomSide: Color = orientation;
+
+  const fwOrientIdx = FOURWAY_CW_ORDER.indexOf(fourWayOrientation);
+  const fwBottomSeat = FOURWAY_CW_ORDER[fwOrientIdx];
+  const fwLeftSeat = FOURWAY_CW_ORDER[(fwOrientIdx + 1) % 4];
+  const fwTopSeat = FOURWAY_CW_ORDER[(fwOrientIdx + 2) % 4];
+  const fwRightSeat = FOURWAY_CW_ORDER[(fwOrientIdx + 3) % 4];
+
+  const renderFourWayStrip = (leftCard: FourWayColor, rightCard: FourWayColor, posLabels: [string, string]) => {
+    const cards: Array<{ seat: FourWayColor; pos: string }> = [
+      { seat: leftCard, pos: posLabels[0] },
+      { seat: rightCard, pos: posLabels[1] },
+    ];
+    return (
+      <div className="grid grid-cols-2 gap-2 px-0.5 py-1.5">
+        {cards.map(({ seat, pos }) => {
+          const seatMeta = FOURWAY_SEAT_MAP[seat];
+          const pal = getFourWayPiecePalette(seat, settings.colorBrightness);
+          const isHumanSeat = !isBotVsBot && seat === fourWayPlayerColor;
+          const seatBot = fourWayBotProfiles[seat];
+          const isElim = Boolean(fourWayBoardMeta?.eliminated[seat]);
+          const score = fourWayBoardMeta?.scores[seat] ?? 0;
+          const isTurnNow = !gameOver && !isElim && liveFwTurn === seat;
+
+          return (
+            <div
+              key={seat}
+              className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border transition-colors min-w-0 ${
+                isTurnNow
+                  ? 'bg-[#26231D] border-[#C69C53]/80'
+                  : isElim
+                    ? 'bg-[#191714] border-[#E8E4DC]/6 opacity-50'
+                    : 'bg-[#1D1B18] border-[#E8E4DC]/10'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                {isHumanSeat ? (
+                  <div className="w-8 h-8 rounded-lg shrink-0 bg-[#25221E] border border-[#E8E4DC]/14 flex items-center justify-center">
+                    <div className="w-5 h-5">
+                      <ChessPiece
+                        type="k"
+                        color={seat === 'w' || seat === 'l' ? 'w' : 'b'}
+                        fourWayColor={seat}
+                        brightness={settings.colorBrightness}
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <BotAvatar bot={seatBot} size="sm" />
+                )}
+
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      className="w-2.5 h-2.5 rounded-full border border-black/45 shrink-0"
+                      style={{ backgroundColor: pal.pieceFill }}
+                    />
+                    <span className="text-xs font-semibold text-[#F4F0E8] truncate">
+                      {isHumanSeat ? 'You' : seatBot.name}
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-[#9C968C] flex items-center gap-1 truncate mt-0.5">
+                    <span>{seatMeta.label}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{pos}</span>
+                    {isElim && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="text-[#D98A7C] font-medium">Eliminated</span>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="text-right shrink-0">
+                <div className="font-mono-tabular text-xs font-semibold text-[#E8E4DC]">
+                  {score} <span className="text-[10px] font-normal text-[#8A847A]">pts</span>
+                </div>
+                {isHumanSeat && premove ? (
+                  <button
+                    type="button"
+                    onClick={() => setPremove(null)}
+                    className="inline-flex items-center gap-0.5 text-[10px] font-medium text-[#EB7373] hover:text-[#F59595]"
+                  >
+                    <span>
+                      {premove.from}→{premove.to}
+                    </span>
+                    <X className="w-3 h-3" />
+                  </button>
+                ) : isTurnNow ? (
+                  <div className="text-[10px] font-medium text-[#C69C53] whitespace-nowrap">
+                    {isBotVsBot && botMatchPaused
+                      ? moves.length === 0
+                        ? 'Ready'
+                        : 'Paused'
+                      : !isHumanSeat && botThinking
+                        ? 'Thinking…'
+                        : 'To move'}
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
 
   const renderPlayerStrip = (side: Color) => {
     const isBotSide = isBotVsBot || side === botColor;
@@ -1129,6 +1513,7 @@ export default function App() {
                   color={playerColor}
                   colorId={playerColor === 'w' ? settings.whitePieceColor : settings.blackPieceColor}
                   brightness={settings.colorBrightness}
+                  backrooms={variant === 'backrooms'}
                 />
               </div>
             </div>
@@ -1210,6 +1595,7 @@ export default function App() {
                           color={side === 'w' ? 'b' : 'w'}
                           colorId={side === 'w' ? settings.blackPieceColor : settings.whitePieceColor}
                           brightness={settings.colorBrightness}
+                          backrooms={variant === 'backrooms'}
                         />
                       </div>
                     ))}
@@ -1395,6 +1781,8 @@ export default function App() {
               subMovesLeft={subMovesLeft}
               orientation={orientation}
               playerColor={playerColor}
+              fourWayOrientation={fourWayOrientation}
+              fourWayPlayerColor={fourWayPlayerColor}
               isPlayerTurn={isPlayerTurn}
               isLiveView={isLiveView}
               isGameOver={Boolean(gameOver)}
@@ -1429,10 +1817,13 @@ export default function App() {
           gameOver={gameOver}
           dismissed={gameOverDismissed}
           matchMode={matchMode}
+          variant={variant}
           bot={activeBot}
           whiteBot={whiteBot}
           blackBot={blackBot}
+          fourWayBots={fourWayBotProfiles}
           playerColor={playerColor}
+          fourWayPlayerColor={fourWayPlayerColor}
           moves={moves}
           showMoveRatings={settings.showMoveRatings}
           whitePieceColor={settings.whitePieceColor}
@@ -1446,9 +1837,13 @@ export default function App() {
             setGameOverDismissed(true);
           }}
           onRematch={() =>
-            matchMode === 'bot-vs-bot'
-              ? startBotVsBotMatch(whiteBotId, blackBotId, true, variant)
-              : startHumanMatch(botId, sideChoice, variant)
+            variant === 'fourway'
+              ? matchMode === 'bot-vs-bot'
+                ? startFourWayBotMatch(fourWayBots, true)
+                : startFourWayHumanMatch(fourWayBots, fourWaySideChoice)
+              : matchMode === 'bot-vs-bot'
+                ? startBotVsBotMatch(whiteBotId, blackBotId, true, variant)
+                : startHumanMatch(botId, sideChoice, variant)
           }
           onChooseOpponent={() => {
             setGameOverDismissed(true);
@@ -1554,6 +1949,8 @@ export default function App() {
             whiteBotId={whiteBotId}
             blackBotId={blackBotId}
             sideChoice={sideChoice}
+            fourWayBots={fourWayBots}
+            fourWaySideChoice={fourWaySideChoice}
             customBotPrompt={customBotPrompt}
             customBotName={customBotName}
             customBotConfig={customBotConfig}
@@ -1568,8 +1965,16 @@ export default function App() {
             onSelectWhiteBot={setWhiteBotId}
             onSelectBlackBot={setBlackBotId}
             onSelectSide={setSideChoice}
+            onSelectFourWayBot={(seat, id) =>
+              setFourWayBots((prev) => ({ ...prev, [seat]: id }))
+            }
+            onSelectFourWaySide={setFourWaySideChoice}
             onStartHumanMatch={(b, s, v) => startHumanMatch(b, s, v ?? variant, modifiers)}
             onStartBotVsBotMatch={(w, b, v) => startBotVsBotMatch(w, b, true, v ?? variant, modifiers)}
+            onStartFourWayHumanMatch={(bots, side) =>
+              startFourWayHumanMatch(bots, side, modifiers)
+            }
+            onStartFourWayBotMatch={(bots) => startFourWayBotMatch(bots, true, modifiers)}
           />
         ) : (
           <div className="max-w-[1320px] mx-auto px-4 sm:px-6 py-4 sm:py-5 flex flex-col lg:flex-row items-center lg:items-stretch justify-center gap-6">
@@ -1578,12 +1983,14 @@ export default function App() {
               className={`w-full flex flex-col justify-center shrink-0 ${
                 variant === 'chess128'
                   ? 'max-w-[820px] lg:max-w-[780px]'
-                  : variant === 'chess256'
-                    ? 'max-w-[740px] lg:max-w-[min(78vh,740px)]'
+                  : variant === 'chess256' || variant === 'fourway'
+                    ? 'max-w-[740px] lg:max-w-[min(76vh,720px)]'
                     : 'max-w-[650px] lg:max-w-[min(68vh,640px)]'
               }`}
             >
-              {renderPlayerStrip(topSide)}
+              {isFourWay
+                ? renderFourWayStrip(fwTopSeat, fwRightSeat, ['Top', 'Right'])
+                : renderPlayerStrip(topSide)}
 
               <div className="flex items-stretch gap-2.5">
                 {settings.showEvalBar && (
@@ -1609,6 +2016,8 @@ export default function App() {
                     subMovesLeft={subMovesLeft}
                     orientation={orientation}
                     playerColor={playerColor}
+                    fourWayOrientation={fourWayOrientation}
+                    fourWayPlayerColor={fourWayPlayerColor}
                     isPlayerTurn={isPlayerTurn}
                     isLiveView={isLiveView}
                     isGameOver={Boolean(gameOver)}
@@ -1639,7 +2048,9 @@ export default function App() {
                 </div>
               </div>
 
-              {renderPlayerStrip(bottomSide)}
+              {isFourWay
+                ? renderFourWayStrip(fwBottomSeat, fwLeftSeat, ['Bottom', 'Left'])
+                : renderPlayerStrip(bottomSide)}
             </div>
 
             {/* Right Match Sidebar */}
@@ -1647,8 +2058,8 @@ export default function App() {
               className={`w-full max-w-[650px] lg:w-[370px] xl:w-[400px] flex flex-col rounded-2xl bg-[#1E1C19] border border-[#E8E4DC]/10 overflow-hidden ${
                 variant === 'chess128'
                   ? 'lg:max-h-[560px]'
-                  : variant === 'chess256'
-                    ? 'lg:max-h-[calc(min(78vh,740px)+110px)]'
+                  : variant === 'chess256' || variant === 'fourway'
+                    ? 'lg:max-h-[calc(min(76vh,720px)+130px)]'
                     : 'lg:max-h-[calc(min(68vh,640px)+110px)]'
               }`}
             >
@@ -1659,7 +2070,13 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => {
-                        if (matchMode !== 'human-vs-bot') startHumanMatch(botId, sideChoice, variant);
+                        if (matchMode !== 'human-vs-bot') {
+                          if (isFourWay) {
+                            startFourWayHumanMatch(fourWayBots, fourWaySideChoice);
+                          } else {
+                            startHumanMatch(botId, sideChoice, variant);
+                          }
+                        }
                       }}
                       className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
                         !isBotVsBot
@@ -1672,7 +2089,13 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => {
-                        if (matchMode !== 'bot-vs-bot') startBotVsBotMatch(whiteBotId, blackBotId, false, variant);
+                        if (matchMode !== 'bot-vs-bot') {
+                          if (isFourWay) {
+                            startFourWayBotMatch(fourWayBots, false);
+                          } else {
+                            startBotVsBotMatch(whiteBotId, blackBotId, false, variant);
+                          }
+                        }
                       }}
                       className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
                         isBotVsBot
@@ -1752,7 +2175,80 @@ export default function App() {
                   </div>
                 )}
 
-                {isBotVsBot ? (
+                {isFourWay ? (
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {FOURWAY_SEATS.map((seat) => {
+                        const isHumanSeat = !isBotVsBot && seat.id === fourWayPlayerColor;
+                        const pal = getFourWayPiecePalette(seat.id, settings.colorBrightness);
+                        return (
+                          <div key={seat.id}>
+                            <label
+                              htmlFor={`fw-bot-${seat.id}`}
+                              className="flex items-center gap-1.5 text-[10px] text-[#9C968C] mb-0.5"
+                            >
+                              <span
+                                className="w-2 h-2 rounded-full border border-black/45 shrink-0"
+                                style={{ backgroundColor: pal.pieceFill }}
+                              />
+                              <span className="truncate">{seat.label}</span>
+                            </label>
+                            {isHumanSeat ? (
+                              <select
+                                id={`fw-bot-${seat.id}`}
+                                value={fourWayPlayerColor}
+                                onChange={(e) => {
+                                  const nextSeat = e.target.value as FourWayColor;
+                                  startFourWayHumanMatch(fourWayBots, nextSeat);
+                                }}
+                                className="w-full bg-[#24271F] border border-[#81B64C]/50 rounded-lg px-2 py-1 text-[11px] font-semibold text-[#D6F2B8] focus:outline-none focus:ring-2 focus:ring-[#81B64C]"
+                              >
+                                {FOURWAY_SEATS.map((opt) => (
+                                  <option key={opt.id} value={opt.id}>
+                                    You ({opt.label})
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <select
+                                id={`fw-bot-${seat.id}`}
+                                value={fourWayBots[seat.id]}
+                                onChange={(e) => {
+                                  const nextBots: FourWaySeatBots = {
+                                    ...fourWayBots,
+                                    [seat.id]: e.target.value as BotId,
+                                  };
+                                  setFourWayBots(nextBots);
+                                  if (moves.length === 0) {
+                                    if (isBotVsBot) {
+                                      startFourWayBotMatch(nextBots, false);
+                                    } else {
+                                      startFourWayHumanMatch(nextBots, fourWayPlayerColor);
+                                    }
+                                  }
+                                }}
+                                className="w-full bg-[#26231F] border border-[#E8E4DC]/12 rounded-lg px-2 py-1 text-[11px] font-medium text-[#F4F0E8] focus:outline-none focus:ring-2 focus:ring-[#C69C53]"
+                              >
+                                {botSelectOptions}
+                              </select>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {isBotVsBot && botMatchPaused && moves.length === 0 && !gameOver && (
+                      <button
+                        type="button"
+                        onClick={() => setBotMatchPaused(false)}
+                        className="w-full py-2 px-3 rounded-lg bg-[#81B64C] hover:bg-[#90C55B] text-[#141A0E] text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                        Start 4-Way Bot Match
+                      </button>
+                    )}
+                  </div>
+                ) : isBotVsBot ? (
                   <div className="space-y-2.5">
                     <div className="grid grid-cols-2 gap-2">
                       <div>
@@ -1810,8 +2306,9 @@ export default function App() {
                   </div>
                 )}
 
-                {((!isBotVsBot && botId === 'custom-ai') ||
-                  (isBotVsBot && (whiteBotId === 'custom-ai' || blackBotId === 'custom-ai'))) && (
+                {((isFourWay && Object.values(fourWayBots).includes('custom-ai')) ||
+                  (!isFourWay && !isBotVsBot && botId === 'custom-ai') ||
+                  (!isFourWay && isBotVsBot && (whiteBotId === 'custom-ai' || blackBotId === 'custom-ai'))) && (
                   <div className="flex items-center justify-between gap-2 text-[11px] text-[#C7C0B5] bg-[#24211D] border border-[#C69C53]/25 rounded-lg px-2.5 py-1.5">
                     <span className="truncate">
                       <span className="text-[#C69C53] font-semibold">Prompt:</span>{' '}
@@ -1861,8 +2358,17 @@ export default function App() {
                         >
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-sm font-semibold text-[#F4F0E8] truncate">
-                              {Math.ceil(displayedMove.ply / 2)}
-                              {displayedMove.color === 'w' ? '.' : '…'} {displayedMove.san}{' '}
+                              {isFourWay && displayedMove.fourWayColor ? (
+                                <>
+                                  {FOURWAY_SEAT_MAP[displayedMove.fourWayColor].shortLabel} #{displayedMove.ply}{' '}
+                                  {displayedMove.san}{' '}
+                                </>
+                              ) : (
+                                <>
+                                  {Math.ceil(displayedMove.ply / 2)}
+                                  {displayedMove.color === 'w' ? '.' : '…'} {displayedMove.san}{' '}
+                                </>
+                              )}
                               <span aria-hidden="true">·</span>{' '}
                               <span style={{ color: CLASSIFICATION_META[displayedMove.classification].color }}>
                                 {CLASSIFICATION_META[displayedMove.classification].label}
@@ -1870,7 +2376,7 @@ export default function App() {
                             </span>
 
                             <div className="flex items-center gap-2 shrink-0">
-                              {settings.showEvalBar && (
+                              {settings.showEvalBar && !isFourWay && (
                                 <span className="font-mono-tabular text-xs text-[#9C968C]">
                                   {formattedEvalText}
                                 </span>
@@ -1963,9 +2469,13 @@ export default function App() {
                         <div className="text-xs font-medium text-[#D8D2C5]">
                           {moves.length === 0
                             ? `${activeVariant.name} · ${
-                                isBotVsBot
-                                  ? `${whiteBot.name} vs ${blackBot.name}`
-                                  : `${activeBot.name} (${activeBot.eloLabel})`
+                                isFourWay
+                                  ? isBotVsBot
+                                    ? '4-Bot Free-For-All'
+                                    : `You (${FOURWAY_SEAT_MAP[fourWayPlayerColor].label}) vs 3 Bots`
+                                  : isBotVsBot
+                                    ? `${whiteBot.name} vs ${blackBot.name}`
+                                    : `${activeBot.name} (${activeBot.eloLabel})`
                               }`
                             : 'Evaluating move…'}
                         </div>
@@ -2028,36 +2538,96 @@ export default function App() {
 
               {/* Scrollable Algebraic Move List */}
               <div className="flex-1 min-h-[160px] overflow-y-auto arena-scroll px-2 py-2">
-                {moveRows.length === 0 ? (
+                {moves.length === 0 ? (
                   <div className="h-full flex flex-col items-center justify-center text-center px-5 py-6">
                     <p className="text-sm font-medium text-[#B8B1A6]">
-                      {isBotVsBot
-                        ? botMatchPaused
-                          ? `${whiteBot.name} vs ${blackBot.name}`
-                          : `${whiteBot.name} is opening as White`
-                        : playerColor === 'w'
-                          ? `Your move as White (${activeVariant.shortName})`
-                          : `${activeBot.name} plays first as White`}
+                      {isFourWay
+                        ? isBotVsBot
+                          ? botMatchPaused
+                            ? '4-Bot Free-For-All Ready'
+                            : `${fourWayBotProfiles.w.name} opens as White`
+                          : fourWayPlayerColor === 'w'
+                            ? 'Your move as White (4-Way Chess)'
+                            : `${fourWayBotProfiles.w.name} opens as White`
+                        : isBotVsBot
+                          ? botMatchPaused
+                            ? `${whiteBot.name} vs ${blackBot.name}`
+                            : `${whiteBot.name} is opening as White`
+                          : playerColor === 'w'
+                            ? `Your move as White (${activeVariant.shortName})`
+                            : `${activeBot.name} plays first as White`}
                     </p>
                     <p className="text-xs text-[#7D776E] mt-1.5 leading-relaxed">
-                      {variant === 'tinyhouse'
-                        ? '4×4 board: Wazir steps 1 orthogonal, Fers steps 1 diagonal, Horse leaps an L-shape (blockable). Click captured pieces in your reserve to drop them. Stalemate wins!'
-                        : variant === 'chess128'
-                          ? '128-Square Chess (16×8): double-wide battlefield with 3 Queens, 4 Rooks, 4 Bishops, 4 Knights, and 16 Pawns per side.'
-                          : variant === 'chess256'
-                            ? '256-Square Chess (16×16): colossal 16×16 arena. Pawns may sprint up to 4 squares on their opening move, with en passant along the path.'
-                            : variant === 'echo'
-                              ? 'Echo Chess: whenever a non-King piece makes a capture, it transforms into the piece it just took.'
-                              : variant === 'fischer'
-                                ? 'Fischer 960: click your King then click your castling Rook (or g/c square) to castle.'
-                                : isBotVsBot
-                                  ? botMatchPaused
-                                    ? 'Choose your variant and both bots, then click Start Bot Match.'
-                                    : 'Watch both bots play automatically, or enter Fullscreen for a pure board view.'
-                                  : `Click or drag any piece to play.${
-                                      settings.allowPremoves ? ' Queue premoves during the bot’s turn.' : ''
-                                    }`}
+                      {variant === 'fourway'
+                        ? '4-Way Chess (14×14 cross, 160 squares): White → Light Grey → Black → Dark Grey clockwise. Pawns promote on their 8th rank; checkmating eliminates a player (+20 pts) until the last King stands.'
+                        : variant === 'tinyhouse'
+                          ? '4×4 board: Wazir steps 1 orthogonal, Fers steps 1 diagonal, Horse leaps an L-shape (blockable). Click captured pieces in your reserve to drop them.'
+                          : variant === 'backrooms'
+                            ? 'Backrooms Chess: Pawns take forward (1–2 on 1st move), diagonally ahead, or straight behind; 2-headed Knights also jump 2 diagonally; Bishops skip distance 2; Rooks capture 1 diagonally; Queens move like Rook + 1 diagonal; Kings cannot step diagonally backward.'
+                            : variant === 'chess128'
+                              ? '128-Square Chess (16×8): double-wide battlefield with 3 Queens, 4 Rooks, 4 Bishops, 4 Knights, and 16 Pawns per side.'
+                              : variant === 'chess256'
+                                ? '256-Square Chess (16×16): colossal 16×16 arena. Pawns may sprint up to 4 squares on their opening move, with en passant along the path.'
+                                : variant === 'echo'
+                                  ? 'Echo Chess: whenever a non-King piece makes a capture, it transforms into the piece it just took.'
+                                  : variant === 'fischer'
+                                    ? 'Fischer 960: click your King then click your castling Rook (or g/c square) to castle.'
+                                    : isBotVsBot
+                                      ? botMatchPaused
+                                        ? 'Choose your variant and both bots, then click Start Bot Match.'
+                                        : 'Watch both bots play automatically, or enter Fullscreen for a pure board view.'
+                                      : `Click or drag any piece to play.${
+                                          settings.allowPremoves ? ' Queue premoves during the bot’s turn.' : ''
+                                        }`}
                     </p>
+                  </div>
+                ) : isFourWay ? (
+                  <div className="space-y-0.5">
+                    {moves.map((m) => {
+                      const seat = m.fourWayColor ?? 'w';
+                      const pal = getFourWayPiecePalette(seat, settings.colorBrightness);
+                      const seatMeta = FOURWAY_SEAT_MAP[seat];
+                      const selected =
+                        (isLiveView && m.ply === moves.length) || viewPly === m.ply;
+                      return (
+                        <button
+                          key={m.ply}
+                          type="button"
+                          onClick={() => setViewPly(m.ply === moves.length ? null : m.ply)}
+                          className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-left transition-colors ${
+                            selected
+                              ? 'bg-[#C69C53]/22 text-[#F5F2EB] font-semibold'
+                              : 'odd:bg-[#23201C]/50 text-[#DCD6CA] hover:bg-[#2C2823]'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="font-mono-tabular text-[11px] text-[#7D776E] w-7 shrink-0">
+                              {m.ply}.
+                            </span>
+                            <span
+                              className="w-2.5 h-2.5 rounded-full border border-black/45 shrink-0"
+                              style={{ backgroundColor: pal.pieceFill }}
+                              title={seatMeta.label}
+                            />
+                            <span className="font-mono-tabular text-[11px] text-[#9C968C] w-6 shrink-0">
+                              {seatMeta.shortLabel}
+                            </span>
+                            <span className="font-mono-tabular text-xs sm:text-[13px] truncate">
+                              {m.san}
+                            </span>
+                            {m.eliminatedPlayers && m.eliminatedPlayers.length > 0 && (
+                              <span className="text-[10px] font-semibold text-[#E08982] shrink-0">
+                                KO {m.eliminatedPlayers.map((c) => FOURWAY_SEAT_MAP[c].shortLabel).join(',')}
+                              </span>
+                            )}
+                          </div>
+                          {settings.showMoveRatings && m.classification && (
+                            <MoveBadge classification={m.classification} size="inline" />
+                          )}
+                        </button>
+                      );
+                    })}
+                    <div ref={moveListEndRef} />
                   </div>
                 ) : (
                   <div className="space-y-0.5">
@@ -2206,11 +2776,20 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={() => setOrientation((prev) => (prev === 'w' ? 'b' : 'w'))}
+                  onClick={() => {
+                    if (isFourWay) {
+                      setFourWayOrientation(
+                        (prev) => FOURWAY_CW_ORDER[(FOURWAY_CW_ORDER.indexOf(prev) + 1) % 4],
+                      );
+                    } else {
+                      setOrientation((prev) => (prev === 'w' ? 'b' : 'w'));
+                    }
+                  }}
+                  title={isFourWay ? 'Rotate board 90° clockwise' : 'Flip board'}
                   className="py-2 px-1.5 rounded-lg bg-[#26231F] hover:bg-[#312D28] text-[11px] font-medium text-[#E8E4DC] flex flex-col items-center gap-1 transition-colors whitespace-nowrap"
                 >
                   <FlipVertical2 className="w-4 h-4 text-[#B8B1A6]" />
-                  Flip
+                  {isFourWay ? 'Rotate' : 'Flip'}
                 </button>
 
                 <button
@@ -2270,10 +2849,13 @@ export default function App() {
         gameOver={gameOver}
         dismissed={gameOverDismissed}
         matchMode={matchMode}
+        variant={variant}
         bot={activeBot}
         whiteBot={whiteBot}
         blackBot={blackBot}
+        fourWayBots={fourWayBotProfiles}
         playerColor={playerColor}
+        fourWayPlayerColor={fourWayPlayerColor}
         moves={moves}
         showMoveRatings={settings.showMoveRatings}
         whitePieceColor={settings.whitePieceColor}
@@ -2287,9 +2869,13 @@ export default function App() {
           setGameOverDismissed(true);
         }}
         onRematch={() =>
-          matchMode === 'bot-vs-bot'
-            ? startBotVsBotMatch(whiteBotId, blackBotId, true, variant)
-            : startHumanMatch(botId, sideChoice, variant)
+          variant === 'fourway'
+            ? matchMode === 'bot-vs-bot'
+              ? startFourWayBotMatch(fourWayBots, true)
+              : startFourWayHumanMatch(fourWayBots, fourWaySideChoice)
+            : matchMode === 'bot-vs-bot'
+              ? startBotVsBotMatch(whiteBotId, blackBotId, true, variant)
+              : startHumanMatch(botId, sideChoice, variant)
         }
         onChooseOpponent={() => {
           setGameOverDismissed(true);

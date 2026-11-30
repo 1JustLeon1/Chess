@@ -4,9 +4,10 @@ export interface VariantProfile {
   id: ChessVariant;
   name: string;
   shortName: string;
-  boardSize: 4 | 8 | 16;
+  boardSize: 4 | 8 | 14 | 16;
   cols: number;
   rows: number;
+  playableSquares?: number;
   tagline: string;
   rulesSummary: string;
   accent: string;
@@ -57,7 +58,7 @@ export const CHESS_VARIANTS: VariantProfile[] = [
     rows: 4,
     tagline: '4×4 board · Drops · Fairy pieces',
     rulesSummary:
-      'Ultra-compact 4×4 board with King, Wazir (1 orthogonal), Fers (1 diagonal), Horse (blockable L-jump), and Pawn. Captured pieces enter your reserve to drop back onto empty squares, and stalemate wins.',
+      'Ultra-compact 4×4 board with King, Wazir (1 orthogonal), Fers (1 diagonal), Horse (blockable L-jump), and Pawn. Captured pieces enter your reserve to drop back onto empty squares; checkmate wins and stalemate is a draw.',
     accent: '#E08E45',
   },
   {
@@ -71,6 +72,31 @@ export const CHESS_VARIANTS: VariantProfile[] = [
     rulesSummary:
       'Whenever a non-King piece makes a capture, it transforms into the type of piece it just captured—turning every trade into a tactical puzzle.',
     accent: '#A970E8',
+  },
+  {
+    id: 'backrooms',
+    name: 'Backrooms Chess',
+    shortName: 'Backrooms',
+    boardSize: 8,
+    cols: 8,
+    rows: 8,
+    tagline: 'Uncanny pieces · Warped moves',
+    rulesSummary:
+      'Eerie 8×8 chess with slightly wrong pieces and warped movement: Pawns capture straight ahead (1–2 on 1st move), diagonally forward, or straight behind; 2-headed Knights also leap 2 squares diagonally; Bishops skip distance 2; Rooks capture 1 step diagonally; Queens move like Rook + 1 diagonal; Kings cannot step diagonally backward.',
+    accent: '#C9B458',
+  },
+  {
+    id: 'fourway',
+    name: '4-Way Chess',
+    shortName: '4-Way',
+    boardSize: 14,
+    cols: 14,
+    rows: 14,
+    playableSquares: 160,
+    tagline: '4 players · 160-sq cross · Grayscale',
+    rulesSummary:
+      'Four-player free-for-all on a 14×14 cross board (White, Light Grey, Black, Dark Grey) moving clockwise. Pawns promote on their 8th rank; checkmated players are eliminated until the last King stands.',
+    accent: '#A8ADB8',
   },
   {
     id: 'chess128',
@@ -112,6 +138,8 @@ export const CHESS128_INITIAL_FEN =
   'rnbqnbrqkrbnqbnr/pppppppppppppppp/16/16/16/16/PPPPPPPPPPPPPPPP/RNBQNBRQKRBNQBNR w KQkq - 0 1';
 export const CHESS256_INITIAL_FEN =
   'rnbqnbrqkrbnqbnr/pppppppppppppppp/16/16/16/16/16/16/16/16/16/16/16/16/PPPPPPPPPPPPPPPP/RNBQNBRQKRBNQBNR w KQkq - 0 1';
+export const FOURWAY_INITIAL_FEN =
+  '3,bR,bN,bB,bK,bQ,bB,bN,bR,3/3,bP,bP,bP,bP,bP,bP,bP,bP,3/14/lR,lP,10,dP,dR/lN,lP,10,dP,dN/lB,lP,10,dP,dB/lK,lP,10,dP,dQ/lQ,lP,10,dP,dK/lB,lP,10,dP,dB/lN,lP,10,dP,dN/lR,lP,10,dP,dR/14/3,wP,wP,wP,wP,wP,wP,wP,wP,3/3,wR,wN,wB,wQ,wK,wB,wN,wR,3 w wKwQlKlQbKbQdKdQ - - 0,0,0,0 0 1';
 
 const FILE_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
 
@@ -210,6 +238,7 @@ export function createInitialFenForVariant(variant: ChessVariant): string {
   switch (variant) {
     case 'standard':
     case 'echo':
+    case 'backrooms':
       return STANDARD_INITIAL_FEN;
     case 'random':
       return generateRandomChessFen();
@@ -217,6 +246,8 @@ export function createInitialFenForVariant(variant: ChessVariant): string {
       return generateFischerChessFen();
     case 'tinyhouse':
       return TINYHOUSE_INITIAL_FEN;
+    case 'fourway':
+      return FOURWAY_INITIAL_FEN;
     case 'chess128':
       return CHESS128_INITIAL_FEN;
     case 'chess256':

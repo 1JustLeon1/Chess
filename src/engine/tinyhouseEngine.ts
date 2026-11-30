@@ -9,7 +9,7 @@ import { modifierKeySignature } from '../data/modifiers';
  * - Crazyhouse Drops: Captured pieces enter capturer's reserve and can be dropped on any empty square
  *   (Pawns cannot be dropped on rank 1 or rank 4)
  * - Promotion: Pawns reaching rank 4 (White) or rank 1 (Black) promote to Fers (f), Wazir (w), or Horse (u)
- * - Stalemate = WIN for the player who delivers stalemate!
+ * - Stalemate = DRAW (0 cp), matching standard chess rules
  */
 
 export const TH_EMPTY = 0;
@@ -923,8 +923,8 @@ export class TinyhouseEngine {
       } else if (!this.isNoCheckMode() && this.turn !== moverSide) {
         const nextLegal = this.generateLegalMoves();
         const oppInCheck = this.isInCheck(this.turn);
-        if (nextLegal.length === 0) {
-          base += oppInCheck ? '#' : '++';
+        if (nextLegal.length === 0 && oppInCheck) {
+          base += '#';
         } else if (oppInCheck) {
           base += '+';
         }
@@ -1073,6 +1073,11 @@ export class TinyhouseEngine {
     if (inCheck && ply < 16) depth++;
 
     if (depth <= 0) {
+      // At ply 1 (1-ply root searches), explicitly detect immediate stalemate so even
+      // shallow bots score stalemating moves as a 0-cp draw instead of static material.
+      if (ply === 1 && !noCheck && !inCheck && this.generateLegalMoves().length === 0) {
+        return 0;
+      }
       return this.evaluate();
     }
 
@@ -1137,7 +1142,8 @@ export class TinyhouseEngine {
     }
 
     if (legalCount === 0) {
-      return noCheck ? 0 : -TH_MATE_SCORE + ply;
+      if (noCheck) return 0;
+      return inCheck ? -TH_MATE_SCORE + ply : 0;
     }
 
     let storeScore = bestScore;
@@ -1183,9 +1189,10 @@ export class TinyhouseEngine {
         const item = results[i];
         this.makeMove(item.move);
         const sameTurn = this.turn === side;
-        const score = sameTurn
+        const rawScore = sameTurn
           ? this.alphaBeta(d - 1, -TH_INF, TH_INF, 1)
           : -this.alphaBeta(d - 1, -TH_INF, TH_INF, 1);
+        const score = rawScore === 0 ? 0 : rawScore;
         this.popRepetition();
         this.unmakeMove(item.move);
 
@@ -1194,7 +1201,8 @@ export class TinyhouseEngine {
           break;
         }
 
-        const scoreWhite = side === 1 ? score : -score;
+        const rawScoreWhite = side === 1 ? score : -score;
+        const scoreWhite = rawScoreWhite === 0 ? 0 : rawScoreWhite;
         let mate: number | null = null;
         if (Math.abs(scoreWhite) > TH_MATE_SCORE - 200) {
           const plies = TH_MATE_SCORE - Math.abs(scoreWhite);

@@ -196,7 +196,7 @@ const FILES_STR = 'abcdefgh';
 const PROMO_CHARS = ['', '', 'n', 'b', 'r', 'q'];
 const PIECE_SAN_CHAR = ['', '', 'N', 'B', 'R', 'Q', 'K'];
 
-export type Standard8x8Variant = 'standard' | 'random' | 'fischer' | 'echo';
+export type Standard8x8Variant = 'standard' | 'random' | 'fischer' | 'echo' | 'backrooms';
 
 export function sqToAlg(sq: number): string {
   const f = sq & 7;
@@ -286,9 +286,18 @@ function sqTo64(sq: number): number {
 
 // Direction offsets in 0x88
 const KNIGHT_DIRS = [-33, -31, -18, -14, 14, 18, 31, 33];
+const BACKROOMS_KNIGHT_DIRS = [-34, -33, -31, -30, -18, -14, 14, 18, 30, 31, 33, 34];
 const BISHOP_DIRS = [-17, -15, 15, 17];
 const ROOK_DIRS = [-16, -1, 1, 16];
 const QUEEN_DIRS = [-17, -16, -15, -1, 1, 15, 16, 17];
+// Backrooms King (Gold General): cannot step diagonally backward!
+const BACKROOMS_WKING_DIRS = [-17, -16, -15, -1, 1, 16];
+const BACKROOMS_BKING_DIRS = [15, 16, 17, -1, 1, -16];
+// Calibrated Backrooms Chess piece values vs PeSTO standard (MG/EG deltas & capture ordering)
+// Pawn (~128/138), 2-Headed Knight (~490/445), Void-Step Bishop (~295/250), Fanged Rook (~575/605), Liminal Queen (~695/710)
+const BACKROOMS_MG_DELTA = [0, 46, 153, -70, 98, -330, 0];
+const BACKROOMS_EG_DELTA = [0, 44, 164, -47, 93, -226, 0];
+const BACKROOMS_MAT = [0, 130, 490, 295, 575, 695, 0];
 
 // Castling rights mask update per 0x88 square
 const CASTLE_MASK = new Uint8Array(128).fill(15);
@@ -688,6 +697,7 @@ export class FastChessEngine {
     if (sq < 0 || (sq & 0x88) !== 0) return false;
     const b = this.board;
     const maxStep = this.modifiers.has('max-range-3') ? 3 : 7;
+    const isBackrooms = this.variant === 'backrooms';
 
     // Pawn attacks
     if (bySide === 1) {
@@ -695,29 +705,51 @@ export class FastChessEngine {
       const s2 = sq + 17;
       if ((s1 & 0x88) === 0 && b[s1] === WP) return true;
       if ((s2 & 0x88) === 0 && b[s2] === WP) return true;
+      if (isBackrooms) {
+        // Straight forward 1, straight backward 1 (red X), and 2-step first-move capture (blue + 1st)
+        const f1 = sq + 16;
+        if ((f1 & 0x88) === 0 && b[f1] === WP) return true;
+        const b1 = sq - 16;
+        if ((b1 & 0x88) === 0 && b[b1] === WP) return true;
+        const f2 = sq + 32;
+        if ((f2 & 0x88) === 0 && (f2 >> 4) === 6 && b[f2] === WP && b[f1] === EMPTY) return true;
+      }
     } else {
       const s1 = sq - 15;
       const s2 = sq - 17;
       if ((s1 & 0x88) === 0 && b[s1] === BP) return true;
       if ((s2 & 0x88) === 0 && b[s2] === BP) return true;
+      if (isBackrooms) {
+        const f1 = sq - 16;
+        if ((f1 & 0x88) === 0 && b[f1] === BP) return true;
+        const b1 = sq + 16;
+        if ((b1 & 0x88) === 0 && b[b1] === BP) return true;
+        const f2 = sq - 32;
+        if ((f2 & 0x88) === 0 && (f2 >> 4) === 1 && b[f2] === BP && b[f1] === EMPTY) return true;
+      }
     }
 
-    // Knight attacks
+    // Knight attacks (12 squares in Backrooms: 8 L-jumps + 4 two-diagonal jumps)
     const knight = bySide === 1 ? WN : BN;
-    for (let i = 0; i < 8; i++) {
-      const s = sq + KNIGHT_DIRS[i];
+    const kDirs = isBackrooms ? BACKROOMS_KNIGHT_DIRS : KNIGHT_DIRS;
+    for (let i = 0; i < kDirs.length; i++) {
+      const s = sq + kDirs[i];
       if ((s & 0x88) === 0 && b[s] === knight) return true;
     }
 
-    // King attacks
+    // King attacks (in Backrooms: Gold General — look outward using the opposite-side offsets!)
     const king = bySide === 1 ? WK : BK;
-    for (let i = 0; i < 8; i++) {
-      const s = sq + QUEEN_DIRS[i];
+    const kingLookDirs = isBackrooms
+      ? (bySide === 1 ? BACKROOMS_BKING_DIRS : BACKROOMS_WKING_DIRS)
+      : QUEEN_DIRS;
+    for (let i = 0; i < kingLookDirs.length; i++) {
+      const s = sq + kingLookDirs[i];
       if ((s & 0x88) === 0 && b[s] === king) return true;
     }
 
-    // Bishop / Queen diagonal attacks
+    // Diagonal attacks (Standard: Bishop/Queen any step; Backrooms: Bishop step !== 2, Rook/Queen step === 1)
     const bishop = bySide === 1 ? WB : BB;
+    const rook = bySide === 1 ? WR : BR;
     const queen = bySide === 1 ? WQ : BQ;
     for (let i = 0; i < 4; i++) {
       const d = BISHOP_DIRS[i];
@@ -726,7 +758,12 @@ export class FastChessEngine {
       while ((s & 0x88) === 0 && step <= maxStep) {
         const p = b[s];
         if (p !== EMPTY) {
-          if (p === bishop || p === queen) return true;
+          if (isBackrooms) {
+            if (p === bishop && step !== 2) return true;
+            if (step === 1 && (p === queen || p === rook)) return true;
+          } else {
+            if (p === bishop || p === queen) return true;
+          }
           break;
         }
         s += d;
@@ -735,7 +772,6 @@ export class FastChessEngine {
     }
 
     // Rook / Queen orthogonal attacks
-    const rook = bySide === 1 ? WR : BR;
     for (let i = 0; i < 4; i++) {
       const d = ROOK_DIRS[i];
       let s = sq + d;
@@ -815,34 +851,72 @@ export class FastChessEngine {
     if (sq < 0 || (sq & 0x88) !== 0) return 0;
     const b = this.board;
     const maxStep = this.modifiers.has('max-range-3') ? 3 : 7;
-
-    // Pawn (value 100)
-    if (bySide === 1) {
-      if (((sq + 15) & 0x88) === 0 && b[sq + 15] === WP) return 100;
-      if (((sq + 17) & 0x88) === 0 && b[sq + 17] === WP) return 100;
-    } else {
-      if (((sq - 15) & 0x88) === 0 && b[sq - 15] === BP) return 100;
-      if (((sq - 17) & 0x88) === 0 && b[sq - 17] === BP) return 100;
-    }
+    const isBackrooms = this.variant === 'backrooms';
     const royalQueen = this.modifiers.has('queen-is-royal');
-    // Under Royal Queen, King is a minor foot piece (~160cp) checked right after Pawns!
-    if (royalQueen) {
-      const king = bySide === 1 ? WK : BK;
-      for (let i = 0; i < 8; i++) {
-        const s = sq + QUEEN_DIRS[i];
-        if ((s & 0x88) === 0 && b[s] === king) return 160;
+
+    const pVal = isBackrooms ? BACKROOMS_MAT[1] : 100;
+    const nVal = isBackrooms ? BACKROOMS_MAT[2] : 320;
+    const bVal = isBackrooms ? BACKROOMS_MAT[3] : 330;
+    const rVal = isBackrooms ? BACKROOMS_MAT[4] : 500;
+    const qVal = royalQueen ? 10000 : (isBackrooms ? BACKROOMS_MAT[5] : 900);
+    const kVal = royalQueen ? 160 : 10000;
+
+    let best = 0;
+    const consider = (v: number) => {
+      if (best === 0 || v < best) best = v;
+    };
+
+    // Pawn
+    if (bySide === 1) {
+      if (((sq + 15) & 0x88) === 0 && b[sq + 15] === WP) return pVal;
+      if (((sq + 17) & 0x88) === 0 && b[sq + 17] === WP) return pVal;
+      if (isBackrooms) {
+        const f1 = sq + 16;
+        if ((f1 & 0x88) === 0 && b[f1] === WP) return pVal;
+        if (((sq - 16) & 0x88) === 0 && b[sq - 16] === WP) return pVal;
+        const f2 = sq + 32;
+        if ((f2 & 0x88) === 0 && (f2 >> 4) === 6 && b[f2] === WP && b[f1] === EMPTY) return pVal;
+      }
+    } else {
+      if (((sq - 15) & 0x88) === 0 && b[sq - 15] === BP) return pVal;
+      if (((sq - 17) & 0x88) === 0 && b[sq - 17] === BP) return pVal;
+      if (isBackrooms) {
+        const f1 = sq - 16;
+        if ((f1 & 0x88) === 0 && b[f1] === BP) return pVal;
+        if (((sq + 16) & 0x88) === 0 && b[sq + 16] === BP) return pVal;
+        const f2 = sq - 32;
+        if ((f2 & 0x88) === 0 && (f2 >> 4) === 1 && b[f2] === BP && b[f1] === EMPTY) return pVal;
       }
     }
-    // Knight (320)
-    const knight = bySide === 1 ? WN : BN;
-    for (let i = 0; i < 8; i++) {
-      const s = sq + KNIGHT_DIRS[i];
-      if ((s & 0x88) === 0 && b[s] === knight) return 320;
+
+    // King
+    const king = bySide === 1 ? WK : BK;
+    const kingLookDirs = isBackrooms
+      ? (bySide === 1 ? BACKROOMS_BKING_DIRS : BACKROOMS_WKING_DIRS)
+      : QUEEN_DIRS;
+    for (let i = 0; i < kingLookDirs.length; i++) {
+      const s = sq + kingLookDirs[i];
+      if ((s & 0x88) === 0 && b[s] === king) {
+        consider(kVal);
+        break;
+      }
     }
-    // Bishop (330)
+
+    // Knight
+    const knight = bySide === 1 ? WN : BN;
+    const kDirs = isBackrooms ? BACKROOMS_KNIGHT_DIRS : KNIGHT_DIRS;
+    for (let i = 0; i < kDirs.length; i++) {
+      const s = sq + kDirs[i];
+      if ((s & 0x88) === 0 && b[s] === knight) {
+        consider(nVal);
+        break;
+      }
+    }
+
+    // Diagonal rays
     const bishop = bySide === 1 ? WB : BB;
+    const rook = bySide === 1 ? WR : BR;
     const queen = bySide === 1 ? WQ : BQ;
-    let hasQueen = false;
     for (let i = 0; i < 4; i++) {
       const d = BISHOP_DIRS[i];
       let s = sq + d;
@@ -850,16 +924,22 @@ export class FastChessEngine {
       while ((s & 0x88) === 0 && step <= maxStep) {
         const p = b[s];
         if (p !== EMPTY) {
-          if (p === bishop) return 330;
-          if (p === queen) hasQueen = true;
+          if (isBackrooms) {
+            if (p === bishop && step !== 2) consider(bVal);
+            else if (step === 1 && p === rook) consider(rVal);
+            else if (step === 1 && p === queen) consider(qVal);
+          } else {
+            if (p === bishop) consider(bVal);
+            else if (p === queen) consider(qVal);
+          }
           break;
         }
         s += d;
         step++;
       }
     }
-    // Rook (500)
-    const rook = bySide === 1 ? WR : BR;
+
+    // Orthogonal rays
     for (let i = 0; i < 4; i++) {
       const d = ROOK_DIRS[i];
       let s = sq + d;
@@ -867,24 +947,16 @@ export class FastChessEngine {
       while ((s & 0x88) === 0 && step <= maxStep) {
         const p = b[s];
         if (p !== EMPTY) {
-          if (p === rook) return 500;
-          if (p === queen) hasQueen = true;
+          if (p === rook) consider(rVal);
+          else if (p === queen) consider(qVal);
           break;
         }
         s += d;
         step++;
       }
     }
-    if (hasQueen) return royalQueen ? 10000 : 900;
-    if (!royalQueen) {
-      // King (10000)
-      const king = bySide === 1 ? WK : BK;
-      for (let i = 0; i < 8; i++) {
-        const s = sq + QUEEN_DIRS[i];
-        if ((s & 0x88) === 0 && b[s] === king) return 10000;
-      }
-    }
-    return 0;
+
+    return best;
   }
 
   public generatePseudoMoves(capturesOnly = false): number[] {
@@ -901,6 +973,7 @@ export class FastChessEngine {
     const adjCastle = this.modifiers.has('adjacent-castle');
     const controlOpp = this.modifiers.has('control-opponent');
     const royalQueen = this.modifiers.has('queen-is-royal');
+    const isBackrooms = this.variant === 'backrooms';
 
     const sidesToGen = controlOpp ? [this.turn, -this.turn] : [this.turn];
 
@@ -990,7 +1063,26 @@ export class FastChessEngine {
               }
             }
 
-            // Pawn captures
+            // Backrooms Pawn extra captures: straight forward 1 (blue), 2 on 1st move (blue+1st), straight backward 1 (red X)
+            if (isBackrooms) {
+              const one = sq + dir;
+              if ((one & 0x88) === 0) {
+                if (canCaptureTarget(b[one])) {
+                  emitPawnLanding(sq, one, FLAG_CAPTURE, (one >> 4) === promoRow);
+                } else if (b[one] === EMPTY && r === startRow) {
+                  const two = one + dir;
+                  if ((two & 0x88) === 0 && canCaptureTarget(b[two])) {
+                    moves.push(encodeMove(sq, two, 0, FLAG_CAPTURE));
+                  }
+                }
+              }
+              const back = sq - dir;
+              if ((back & 0x88) === 0 && canCaptureTarget(b[back])) {
+                moves.push(encodeMove(sq, back, 0, FLAG_CAPTURE));
+              }
+            }
+
+            // Pawn diagonal forward captures (+ en passant)
             const capOffsets = side === 1 ? [-17, -15] : [15, 17];
             for (let i = 0; i < 2; i++) {
               const to = sq + capOffsets[i];
@@ -1007,9 +1099,10 @@ export class FastChessEngine {
               }
             }
           } else if (absP === 2) {
-            // Knight
-            for (let i = 0; i < 8; i++) {
-              const to = sq + KNIGHT_DIRS[i];
+            // Knight (Backrooms: 12 squares — 8 L-jumps + 4 two-diagonal leaps)
+            const kDirs = isBackrooms ? BACKROOMS_KNIGHT_DIRS : KNIGHT_DIRS;
+            for (let i = 0; i < kDirs.length; i++) {
+              const to = sq + kDirs[i];
               if ((to & 0x88) !== 0) continue;
               const target = b[to];
               if (target === EMPTY) {
@@ -1019,9 +1112,12 @@ export class FastChessEngine {
               }
             }
           } else if (absP === 6) {
-            // King
-            for (let i = 0; i < 8; i++) {
-              const to = sq + QUEEN_DIRS[i];
+            // King (Backrooms: Gold General — no backward diagonals)
+            const kingDirs = isBackrooms
+              ? (side === 1 ? BACKROOMS_WKING_DIRS : BACKROOMS_BKING_DIRS)
+              : QUEEN_DIRS;
+            for (let i = 0; i < kingDirs.length; i++) {
+              const to = sq + kingDirs[i];
               if ((to & 0x88) !== 0) continue;
               const target = b[to];
               if (target === EMPTY) {
@@ -1095,39 +1191,117 @@ export class FastChessEngine {
             }
           } else {
             // Sliders: Bishop (3), Rook (4), Queen (5)
-            const dirs = absP === 3 ? BISHOP_DIRS : absP === 4 ? ROOK_DIRS : QUEEN_DIRS;
             const bPromoRow = side === 1 ? 0 : 7;
-            for (let i = 0; i < dirs.length; i++) {
-              const d = dirs[i];
-              let to = sq + d;
-              let step = 1;
-              while ((to & 0x88) === 0 && step <= maxStep) {
-                const target = b[to];
-                const isBPromo = absP === 3 && bishopPromo && (to >> 4) === bPromoRow;
-                if (target === EMPTY) {
-                  if (isBPromo) {
-                    if (!capturesOnly) {
-                      moves.push(encodeMove(sq, to, 5, 0));
-                      moves.push(encodeMove(sq, to, 4, 0));
-                    } else {
-                      moves.push(encodeMove(sq, to, 5, 0));
+            if (isBackrooms) {
+              if (absP === 3) {
+                // Backrooms Bishop: slides diagonally on steps 1, 3, 4, ... (CANNOT land on step 2!)
+                for (let i = 0; i < 4; i++) {
+                  const d = BISHOP_DIRS[i];
+                  let to = sq + d;
+                  let step = 1;
+                  while ((to & 0x88) === 0 && step <= maxStep) {
+                    const target = b[to];
+                    if (step === 2) {
+                      if (target !== EMPTY) break;
+                      to += d;
+                      step++;
+                      continue;
                     }
-                  } else if (!capturesOnly) {
-                    moves.push(encodeMove(sq, to, 0, 0));
-                  }
-                } else {
-                  if (canCaptureTarget(target)) {
-                    if (isBPromo) {
-                      moves.push(encodeMove(sq, to, 5, FLAG_CAPTURE));
-                      moves.push(encodeMove(sq, to, 4, FLAG_CAPTURE));
+                    const isBPromo = bishopPromo && (to >> 4) === bPromoRow;
+                    if (target === EMPTY) {
+                      if (isBPromo) {
+                        if (!capturesOnly) {
+                          moves.push(encodeMove(sq, to, 5, 0));
+                          moves.push(encodeMove(sq, to, 4, 0));
+                        } else {
+                          moves.push(encodeMove(sq, to, 5, 0));
+                        }
+                      } else if (!capturesOnly) {
+                        moves.push(encodeMove(sq, to, 0, 0));
+                      }
                     } else {
-                      moves.push(encodeMove(sq, to, 0, FLAG_CAPTURE));
+                      if (canCaptureTarget(target)) {
+                        if (isBPromo) {
+                          moves.push(encodeMove(sq, to, 5, FLAG_CAPTURE));
+                          moves.push(encodeMove(sq, to, 4, FLAG_CAPTURE));
+                        } else {
+                          moves.push(encodeMove(sq, to, 0, FLAG_CAPTURE));
+                        }
+                      }
+                      break;
                     }
+                    to += d;
+                    step++;
                   }
-                  break;
                 }
-                to += d;
-                step++;
+              } else {
+                // Backrooms Rook (4): orthogonal slider + 1-step diagonal CAPTURE ONLY (red X)
+                // Backrooms Queen (5): orthogonal slider + 1-step diagonal MOVE OR CAPTURE (blue O)
+                for (let i = 0; i < 4; i++) {
+                  const d = ROOK_DIRS[i];
+                  let to = sq + d;
+                  let step = 1;
+                  while ((to & 0x88) === 0 && step <= maxStep) {
+                    const target = b[to];
+                    if (target === EMPTY) {
+                      if (!capturesOnly) moves.push(encodeMove(sq, to, 0, 0));
+                    } else {
+                      if (canCaptureTarget(target)) {
+                        moves.push(encodeMove(sq, to, 0, FLAG_CAPTURE));
+                      }
+                      break;
+                    }
+                    to += d;
+                    step++;
+                  }
+                }
+                for (let i = 0; i < 4; i++) {
+                  const to = sq + BISHOP_DIRS[i];
+                  if ((to & 0x88) !== 0) continue;
+                  const target = b[to];
+                  if (target === EMPTY) {
+                    if (absP === 5 && !capturesOnly) {
+                      moves.push(encodeMove(sq, to, 0, 0));
+                    }
+                  } else if (canCaptureTarget(target)) {
+                    moves.push(encodeMove(sq, to, 0, FLAG_CAPTURE));
+                  }
+                }
+              }
+            } else {
+              const dirs = absP === 3 ? BISHOP_DIRS : absP === 4 ? ROOK_DIRS : QUEEN_DIRS;
+              for (let i = 0; i < dirs.length; i++) {
+                const d = dirs[i];
+                let to = sq + d;
+                let step = 1;
+                while ((to & 0x88) === 0 && step <= maxStep) {
+                  const target = b[to];
+                  const isBPromo = absP === 3 && bishopPromo && (to >> 4) === bPromoRow;
+                  if (target === EMPTY) {
+                    if (isBPromo) {
+                      if (!capturesOnly) {
+                        moves.push(encodeMove(sq, to, 5, 0));
+                        moves.push(encodeMove(sq, to, 4, 0));
+                      } else {
+                        moves.push(encodeMove(sq, to, 5, 0));
+                      }
+                    } else if (!capturesOnly) {
+                      moves.push(encodeMove(sq, to, 0, 0));
+                    }
+                  } else {
+                    if (canCaptureTarget(target)) {
+                      if (isBPromo) {
+                        moves.push(encodeMove(sq, to, 5, FLAG_CAPTURE));
+                        moves.push(encodeMove(sq, to, 4, FLAG_CAPTURE));
+                      } else {
+                        moves.push(encodeMove(sq, to, 0, FLAG_CAPTURE));
+                      }
+                    }
+                    break;
+                  }
+                  to += d;
+                  step++;
+                }
               }
             }
 
@@ -1414,8 +1588,8 @@ export class FastChessEngine {
       if (from === this.bkRookSq || to === this.bkRookSq) { this.castle &= ~CASTLE_BK; this.qCastle &= ~CASTLE_BK; }
       if (from === this.bqRookSq || to === this.bqRookSq) { this.castle &= ~CASTLE_BQ; this.qCastle &= ~CASTLE_BQ; }
 
-      // Update en passant square
-      if ((piece === WP || piece === BP) && Math.abs(to - from) === 32) {
+      // Update en passant square (only on quiet 2-step pawn advance, not a 2-step Backrooms capture)
+      if ((piece === WP || piece === BP) && Math.abs(to - from) === 32 && captured === EMPTY) {
         this.ep = (from + to) >> 1;
       } else {
         this.ep = -1;
@@ -1625,7 +1799,10 @@ export class FastChessEngine {
 
   public getMaterialBalanceWhite(): number {
     const kVal = this.modifiers.has('queen-is-royal') ? 160 : 0;
-    const vals = [0, 100, 320, 330, 500, 900, kVal];
+    const vals =
+      this.variant === 'backrooms'
+        ? [0, BACKROOMS_MAT[1], BACKROOMS_MAT[2], BACKROOMS_MAT[3], BACKROOMS_MAT[4], BACKROOMS_MAT[5], kVal]
+        : [0, 100, 320, 330, 500, 900, kVal];
     let mat = 0;
     for (let r = 0; r < 8; r++) {
       for (let f = 0; f < 8; f++) {
@@ -1648,6 +1825,7 @@ export class FastChessEngine {
     const isBishopPromo = this.modifiers.has('bishop-promotion');
     const isRoyalQueen = this.modifiers.has('queen-is-royal');
     const isCoinFlip = this.modifiers.has('coin-flip-turn');
+    const isBackrooms = this.variant === 'backrooms';
     const maxStep = isShortLeash ? 3 : 7;
 
     let mgW = 0, egW = 0, mgB = 0, egB = 0;
@@ -1672,6 +1850,10 @@ export class FastChessEngine {
           } else {
             mgW += MG_WHITE[p][sq];
             egW += EG_WHITE[p][sq];
+            if (isBackrooms) {
+              mgW += BACKROOMS_MG_DELTA[p];
+              egW += BACKROOMS_EG_DELTA[p];
+            }
             phase += PHASE_WEIGHT[p];
           }
           if (p === WB) {
@@ -1697,9 +1879,11 @@ export class FastChessEngine {
             let safeEscapes = 0;
             for (let di = 0; di < 8 && safeEscapes < 3; di++) {
               const d = QUEEN_DIRS[di];
+              const isDiag = d === -17 || d === -15 || d === 15 || d === 17;
+              const dirMax = isBackrooms && isDiag ? 1 : maxStep;
               let s = sq + d;
               let step = 1;
-              while ((s & 0x88) === 0 && step <= maxStep) {
+              while ((s & 0x88) === 0 && step <= dirMax) {
                 const tp = b[s];
                 if (tp > 0) break;
                 if (!this.isSquareAttacked(s, -1)) {
@@ -1727,6 +1911,10 @@ export class FastChessEngine {
           } else {
             mgB += MG_BLACK[ap][sq];
             egB += EG_BLACK[ap][sq];
+            if (isBackrooms) {
+              mgB += BACKROOMS_MG_DELTA[ap];
+              egB += BACKROOMS_EG_DELTA[ap];
+            }
             phase += PHASE_WEIGHT[ap];
           }
           if (ap === 3) {
@@ -1749,9 +1937,11 @@ export class FastChessEngine {
             let safeEscapes = 0;
             for (let di = 0; di < 8 && safeEscapes < 3; di++) {
               const d = QUEEN_DIRS[di];
+              const isDiag = d === -17 || d === -15 || d === 15 || d === 17;
+              const dirMax = isBackrooms && isDiag ? 1 : maxStep;
               let s = sq + d;
               let step = 1;
-              while ((s & 0x88) === 0 && step <= maxStep) {
+              while ((s & 0x88) === 0 && step <= dirMax) {
                 const tp = b[s];
                 if (tp < 0) break;
                 if (!this.isSquareAttacked(s, 1)) {
@@ -1908,6 +2098,11 @@ export class FastChessEngine {
       if (this.variant === 'echo' && attacker !== 6) {
         const gain = MG_VALUE[victim] * 2 - MG_VALUE[attacker];
         return 1_000_000 + gain;
+      }
+      if (this.variant === 'backrooms') {
+        const vVal = isRoyalQueen && victim === 6 ? 160 : (BACKROOMS_MAT[victim] || 100);
+        const aVal = isRoyalQueen && attacker === 6 ? 160 : (BACKROOMS_MAT[attacker] || 100);
+        return 1_000_000 + vVal * 10 - aVal;
       }
       if (isRoyalQueen) {
         // King is a minor piece slightly stronger than a Pawn (rank 1.5 -> 24 vs Pawn 16, Knight 32)

@@ -1,5 +1,17 @@
 import type { Color } from 'chess.js';
-import type { AnyPieceSymbol, ChessVariant, GameModifierId, GameOverState } from '../types/chess';
+import type { AnyPieceSymbol, ChessVariant, FourWayColor, GameModifierId, GameOverState } from '../types/chess';
+import {
+  FW_EMPTY,
+  FW_FILES,
+  FW_RANKS,
+  FourWayEngine,
+  fwMoveToUci,
+  fwSeatOf,
+  fwSeatToColor,
+  fwSqToAlg,
+  fwTypeOf,
+  isFourWayPlayable,
+} from './fourWayEngine';
 import {
   FastChessEngine,
   EMPTY,
@@ -71,17 +83,22 @@ const TH_PROMO_CHAR_UPPER: Record<number, string> = {
 export interface BoardCellView {
   type: AnyPieceSymbol;
   color: Color;
+  /** True 4-Way Chess seat color ('w' | 'l' | 'b' | 'd') when variant === 'fourway' */
+  fourWayColor?: FourWayColor;
   square: string;
 }
 
 export interface ParsedVariantBoard {
-  size: 4 | 8 | 16;
+  size: 4 | 8 | 14 | 16;
   cols: number;
   rows: number;
   files: readonly string[];
   ranks: readonly string[];
   grid: Array<Array<BoardCellView | null>>;
   turn: Color;
+  fourWayTurn?: FourWayColor;
+  fourWayEliminated?: Record<FourWayColor, boolean>;
+  fourWayScores?: Record<FourWayColor, number>;
   inCheck: boolean;
   checkedKingSquare: string | null;
   /** All attacked royal squares (King + Royal Queen when queen-is-royal is active) */
@@ -114,17 +131,22 @@ export interface AppliedVariantMove {
   nextSubMovesLeft: number;
   coinFlipExtraTurn: boolean;
   randomPromotedTo?: AnyPieceSymbol;
+  eliminatedPlayers?: FourWayColor[];
 }
 
 // Reusable scratch engine instances for synchronous UI queries (fast, zero allocations)
 const ui8Engine = new FastChessEngine();
 const uiThEngine = new TinyhouseEngine();
 const uiBigEngine = new BigBoardEngine();
+const uiFwEngine = new FourWayEngine();
 
 export function simplifyVariantFen(fen: string, variant: ChessVariant): string {
   const parts = fen.trim().split(/\s+/);
   if (variant === 'tinyhouse') {
     return `${parts[0] ?? ''} ${parts[1] ?? 'w'}`;
+  }
+  if (variant === 'fourway') {
+    return `${parts[0] ?? ''} ${parts[1] ?? 'w'} ${parts[4] ?? '-'}`;
   }
   return parts.slice(0, 4).join(' ');
 }
@@ -132,6 +154,13 @@ export function simplifyVariantFen(fen: string, variant: ChessVariant): string {
 export function getTurnFromFen(fen: string): Color {
   const parts = fen.trim().split(/\s+/);
   return parts[1] === 'b' ? 'b' : 'w';
+}
+
+export function getFourWayTurnFromFen(fen: string): FourWayColor {
+  const parts = fen.trim().split(/\s+/);
+  const t = parts[1];
+  if (t === 'w' || t === 'l' || t === 'b' || t === 'd') return t;
+  return 'w';
 }
 
 function setFenTurn(fen: string, turn: Color): string {
@@ -145,6 +174,68 @@ export function parseVariantBoard(
   variant: ChessVariant,
   modifiers: GameModifierId[] = [],
 ): ParsedVariantBoard {
+  if (variant === 'fourway') {
+    uiFwEngine.loadFen(fen, modifiers);
+    const grid: Array<Array<BoardCellView | null>> = [];
+    for (let r = 0; r < 14; r++) {
+      const row: Array<BoardCellView | null> = [];
+      for (let c = 0; c < 14; c++) {
+        const cell = uiFwEngine.board[r * 14 + c];
+        if (!isFourWayPlayable(r, c) || cell === FW_EMPTY) {
+          row.push(null);
+        } else {
+          const fwColor = fwSeatToColor(fwSeatOf(cell));
+          row.push({
+            type: PIECE_8_MAP[fwTypeOf(cell)],
+            color: fwColor === 'w' || fwColor === 'l' ? 'w' : 'b',
+            fourWayColor: fwColor,
+            square: `${FW_FILES[c]}${FW_RANKS[r]}`,
+          });
+        }
+      }
+      grid.push(row);
+    }
+
+    const fwTurn = fwSeatToColor(uiFwEngine.turn);
+    const attackedRoyals: string[] = [];
+    if (!modifiers.includes('capture-king')) {
+      for (let s = 0; s < 4; s++) {
+        if (!uiFwEngine.eliminated[s] && uiFwEngine.isInCheck(s) && uiFwEngine.kingSq[s] >= 0) {
+          attackedRoyals.push(fwSqToAlg(uiFwEngine.kingSq[s]));
+        }
+      }
+    }
+    const turnInCheck = !modifiers.includes('capture-king') && uiFwEngine.isInCheck(uiFwEngine.turn);
+    const turnKingSq = uiFwEngine.kingSq[uiFwEngine.turn];
+
+    return {
+      size: 14,
+      cols: 14,
+      rows: 14,
+      files: FW_FILES,
+      ranks: FW_RANKS,
+      grid,
+      turn: fwTurn === 'w' || fwTurn === 'l' ? 'w' : 'b',
+      fourWayTurn: fwTurn,
+      fourWayEliminated: {
+        w: uiFwEngine.eliminated[0],
+        l: uiFwEngine.eliminated[1],
+        b: uiFwEngine.eliminated[2],
+        d: uiFwEngine.eliminated[3],
+      },
+      fourWayScores: {
+        w: uiFwEngine.scores[0],
+        l: uiFwEngine.scores[1],
+        b: uiFwEngine.scores[2],
+        d: uiFwEngine.scores[3],
+      },
+      inCheck: turnInCheck,
+      checkedKingSquare: turnInCheck && turnKingSq >= 0 ? fwSqToAlg(turnKingSq) : null,
+      attackedRoyalSquares: attackedRoyals,
+      pockets: { w: [], b: [] },
+    };
+  }
+
   if (variant === 'tinyhouse') {
     uiThEngine.loadFen(fen, undefined, modifiers);
     const grid: Array<Array<BoardCellView | null>> = [];
@@ -290,6 +381,28 @@ export function getVariantLegalMoves(
   subMovesLeft = 1,
 ): VariantLegalMove[] {
   const isRandPromo = modifiers.includes('random-promotion');
+
+  if (variant === 'fourway') {
+    uiFwEngine.loadFen(fen, modifiers);
+    const moves = uiFwEngine.generateLegalMoves();
+    return moves.map((m) => {
+      const cell = uiFwEngine.board[m.from];
+      const piece = PIECE_8_MAP[fwTypeOf(cell)];
+      const capCell = m.isEp ? uiFwEngine.board[m.epVictimSq] : uiFwEngine.board[m.to];
+      const captured = m.isCapture && capCell !== FW_EMPTY ? PIECE_8_MAP[fwTypeOf(capCell)] : undefined;
+      return {
+        uci: fwMoveToUci(m),
+        from: fwSqToAlg(m.from),
+        to: fwSqToAlg(m.to),
+        san: `${fwSqToAlg(m.from)}-${fwSqToAlg(m.to)}`,
+        piece,
+        captured,
+        promotion: m.promo ? PIECE_8_MAP[m.promo] : undefined,
+        isCastle: m.isCastle,
+        isRandomPromo: isRandPromo && m.promo > 0,
+      };
+    });
+  }
 
   if (variant === 'tinyhouse') {
     uiThEngine.loadFen(fen, undefined, modifiers, subMovesLeft);
@@ -437,6 +550,49 @@ export function applyVariantMoveByUci(
 ): AppliedVariantMove | null {
   const isRandPromo = modifiers.includes('random-promotion');
   const isCoinFlip = modifiers.includes('coin-flip-turn');
+
+  if (variant === 'fourway') {
+    uiFwEngine.loadFen(fen, modifiers);
+    const legal = uiFwEngine.generateLegalMoves();
+    const matched = legal.find((m) => fwMoveToUci(m) === uci);
+    if (!matched) return null;
+
+    const movingCell = uiFwEngine.board[matched.from];
+    const piece = PIECE_8_MAP[fwTypeOf(movingCell)];
+    let promo = matched.promo;
+    let randomPromotedTo: AnyPieceSymbol | undefined;
+
+    if (isRandPromo && promo > 0) {
+      const pool = [5, 4, 3, 2];
+      promo = pool[Math.floor(Math.random() * pool.length)];
+      randomPromotedTo = PIECE_8_MAP[promo];
+      matched.promo = promo;
+    }
+
+    const applied = uiFwEngine.applyMove(matched);
+    const fenAfter = uiFwEngine.toFen();
+    const inCheckAfter = !modifiers.includes('capture-king') && uiFwEngine.isInCheck(uiFwEngine.turn);
+
+    return {
+      fenAfter,
+      inCheckAfter,
+      nextSubMovesLeft: 1,
+      coinFlipExtraTurn: false,
+      randomPromotedTo,
+      eliminatedPlayers: applied.eliminatedNow,
+      move: {
+        uci: fwMoveToUci(matched),
+        from: fwSqToAlg(matched.from),
+        to: fwSqToAlg(matched.to),
+        san: applied.san,
+        piece,
+        captured: applied.capturedPiece,
+        promotion: promo ? PIECE_8_MAP[promo] : undefined,
+        isCastle: matched.isCastle,
+        isRandomPromo: isRandPromo && promo > 0,
+      },
+    };
+  }
 
   if (variant === 'tinyhouse') {
     uiThEngine.loadFen(fen, undefined, modifiers, subMovesLeft);
@@ -743,6 +899,22 @@ export function evaluateVariantGameOver(
   const hasRoyalQueen = modifiers.includes('queen-is-royal');
   const hasBishopPromo = modifiers.includes('bishop-promotion');
 
+  if (variant === 'fourway') {
+    uiFwEngine.loadFen(fen, modifiers, visitedFens);
+    const res = uiFwEngine.checkGameOver();
+    if (!res) return null;
+    const compatWinner: Color | 'draw' =
+      res.winner === 'draw' ? 'draw' : res.winner === 'w' || res.winner === 'l' ? 'w' : 'b';
+    return {
+      winner: compatWinner,
+      fourWayWinner: res.winner,
+      fourWayStandings: res.standings,
+      reason: res.reason,
+      headline: res.headline,
+      detail: res.detail,
+    };
+  }
+
   if (variant === 'tinyhouse') {
     uiThEngine.loadFen(fen, undefined, modifiers);
 
@@ -806,10 +978,10 @@ export function evaluateVariantGameOver(
         };
       }
       return {
-        winner,
-        reason: 'checkmate',
-        headline: winner === 'w' ? 'White wins by stalemate' : 'Black wins by stalemate',
-        detail: 'In Tiny House Chess, trapping the opponent with no legal moves wins the game!',
+        winner: 'draw',
+        reason: 'stalemate',
+        headline: 'Draw by stalemate',
+        detail: 'The side to move has no legal moves and is not in check.',
       };
     }
 
@@ -1144,6 +1316,15 @@ export function computeVariantMaterial(
 } {
   const parsed = parseVariantBoard(fen, variant, modifiers);
 
+  if (variant === 'fourway') {
+    return {
+      capturedByWhite: [],
+      capturedByBlack: [],
+      whiteDiff: 0,
+      pockets: { w: [], b: [] },
+    };
+  }
+
   if (variant === 'tinyhouse') {
     let whiteMat = 0;
     let blackMat = 0;
@@ -1181,13 +1362,20 @@ export function computeVariantMaterial(
   };
 
   const isRoyalQueen = modifiers.includes('queen-is-royal');
+  const isBackrooms = variant === 'backrooms';
+  const backroomsVals: Record<string, number> = { p: 1, n: 5, b: 3, r: 6, q: 7, k: 0 };
   let whiteMat = 0;
   let blackMat = 0;
   for (const row of parsed.grid) {
     for (const cell of row) {
       if (!cell) continue;
       current[cell.color][cell.type] = (current[cell.color][cell.type] ?? 0) + 1;
-      const val = isRoyalQueen && cell.type === 'k' ? 1.5 : MAT_VAL_ANY[cell.type];
+      const val =
+        isRoyalQueen && cell.type === 'k'
+          ? 1.5
+          : isBackrooms
+            ? (backroomsVals[cell.type] ?? MAT_VAL_ANY[cell.type])
+            : MAT_VAL_ANY[cell.type];
       if (cell.color === 'w') whiteMat += val;
       else blackMat += val;
     }
@@ -1223,6 +1411,7 @@ export function getVariantPremoveTargets(
   from: string,
   playerColor: Color,
   modifiers: GameModifierId[] = [],
+  fourWayPlayerColor?: FourWayColor,
 ): string[] {
   const parsed = parseVariantBoard(fen, variant, modifiers);
   const maxRange = modifiers.includes('max-range-3') ? 3 : Math.max(parsed.rows, parsed.cols) - 1;
@@ -1256,6 +1445,60 @@ export function getVariantPremoveTargets(
     }
   }
   if (!cell) return [];
+  if (variant === 'fourway') {
+    if (fourWayPlayerColor && cell.fourWayColor !== fourWayPlayerColor) return [];
+    const targets: string[] = [];
+    const addFw = (r: number, f: number) => {
+      if (isFourWayPlayable(r, f)) targets.push(`${FW_FILES[f]}${FW_RANKS[r]}`);
+    };
+    const seat = cell.fourWayColor ?? 'w';
+    switch (cell.type) {
+      case 'p': {
+        const dr = seat === 'w' ? -1 : seat === 'b' ? 1 : 0;
+        const dc = seat === 'l' ? 1 : seat === 'd' ? -1 : 0;
+        addFw(r0 + dr, f0 + dc);
+        if ((seat === 'w' && r0 === 12) || (seat === 'b' && r0 === 1) || (seat === 'l' && f0 === 1) || (seat === 'd' && f0 === 12)) {
+          addFw(r0 + dr * 2, f0 + dc * 2);
+        }
+        if (pawnBack) addFw(r0 - dr, f0 - dc);
+        if (dr !== 0) {
+          addFw(r0 + dr, f0 - 1);
+          addFw(r0 + dr, f0 + 1);
+        } else {
+          addFw(r0 - 1, f0 + dc);
+          addFw(r0 + 1, f0 + dc);
+        }
+        break;
+      }
+      case 'n':
+        for (const [dr, df] of [[-2,-1],[-2,1],[-1,-2],[-1,2],[1,-2],[1,2],[2,-1],[2,1]]) addFw(r0 + dr, f0 + df);
+        break;
+      case 'b':
+        for (const [dr, df] of [[-1,-1],[-1,1],[1,-1],[1,1]]) {
+          for (let s = 1; s <= maxRange; s++) addFw(r0 + dr * s, f0 + df * s);
+        }
+        break;
+      case 'r':
+        for (const [dr, df] of [[-1,0],[1,0],[0,-1],[0,1]]) {
+          for (let s = 1; s <= maxRange; s++) addFw(r0 + dr * s, f0 + df * s);
+        }
+        break;
+      case 'q':
+        for (const [dr, df] of [[-1,-1],[-1,1],[1,-1],[1,1],[-1,0],[1,0],[0,-1],[0,1]]) {
+          for (let s = 1; s <= maxRange; s++) addFw(r0 + dr * s, f0 + df * s);
+        }
+        break;
+      case 'k':
+        for (let dr = -1; dr <= 1; dr++) {
+          for (let df = -1; df <= 1; df++) {
+            if (dr === 0 && df === 0) continue;
+            addFw(r0 + dr, f0 + df);
+          }
+        }
+        break;
+    }
+    return targets;
+  }
   if (cell.color !== playerColor && !controlOpp) return [];
 
   const pieceColor = cell.color;
@@ -1266,13 +1509,14 @@ export function getVariantPremoveTargets(
     }
   };
 
+  const isBackrooms = variant === 'backrooms';
   switch (cell.type) {
     case 'p': {
       const dr = pieceColor === 'w' ? -1 : 1;
       add(r0 + dr, f0);
       add(r0 + dr, f0 - 1);
       add(r0 + dr, f0 + 1);
-      if (pawnBack) add(r0 - dr, f0);
+      if (pawnBack || isBackrooms) add(r0 - dr, f0);
       if (variant !== 'tinyhouse') {
         const startRow = pieceColor === 'w' ? parsed.rows - 2 : 1;
         if (r0 === startRow) {
@@ -1294,17 +1538,24 @@ export function getVariantPremoveTargets(
     }
     case 'u':
     case 'n': {
-      for (const [dr, df] of [
+      const kJumps: Array<[number, number]> = [
         [-2, -1], [-2, 1], [-1, -2], [-1, 2],
         [1, -2], [1, 2], [2, -1], [2, 1],
-      ]) {
+      ];
+      if (isBackrooms) {
+        kJumps.push([-2, -2], [-2, 2], [2, -2], [2, 2]);
+      }
+      for (const [dr, df] of kJumps) {
         add(r0 + dr, f0 + df);
       }
       break;
     }
     case 'b': {
       for (const [dr, df] of [[-1, -1], [-1, 1], [1, -1], [1, 1]]) {
-        for (let s = 1; s <= maxRange; s++) add(r0 + dr * s, f0 + df * s);
+        for (let s = 1; s <= maxRange; s++) {
+          if (isBackrooms && s === 2) continue;
+          add(r0 + dr * s, f0 + df * s);
+        }
       }
       break;
     }
@@ -1312,14 +1563,24 @@ export function getVariantPremoveTargets(
       for (const [dr, df] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
         for (let s = 1; s <= maxRange; s++) add(r0 + dr * s, f0 + df * s);
       }
+      if (isBackrooms) {
+        for (const [dr, df] of [[-1, -1], [-1, 1], [1, -1], [1, 1]]) add(r0 + dr, f0 + df);
+      }
       break;
     }
     case 'q': {
-      for (const [dr, df] of [
-        [-1, -1], [-1, 1], [1, -1], [1, 1],
-        [-1, 0], [1, 0], [0, -1], [0, 1],
-      ]) {
-        for (let s = 1; s <= maxRange; s++) add(r0 + dr * s, f0 + df * s);
+      if (isBackrooms) {
+        for (const [dr, df] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+          for (let s = 1; s <= maxRange; s++) add(r0 + dr * s, f0 + df * s);
+        }
+        for (const [dr, df] of [[-1, -1], [-1, 1], [1, -1], [1, 1]]) add(r0 + dr, f0 + df);
+      } else {
+        for (const [dr, df] of [
+          [-1, -1], [-1, 1], [1, -1], [1, 1],
+          [-1, 0], [1, 0], [0, -1], [0, 1],
+        ]) {
+          for (let s = 1; s <= maxRange; s++) add(r0 + dr * s, f0 + df * s);
+        }
       }
       if (modifiers.includes('queen-is-royal')) {
         const homeRow = pieceColor === 'w' ? parsed.rows - 1 : 0;
@@ -1331,10 +1592,20 @@ export function getVariantPremoveTargets(
       break;
     }
     case 'k': {
-      for (let dr = -1; dr <= 1; dr++) {
-        for (let df = -1; df <= 1; df++) {
-          if (dr === 0 && df === 0) continue;
+      if (isBackrooms) {
+        const fwd = pieceColor === 'w' ? -1 : 1;
+        for (const [dr, df] of [
+          [fwd, -1], [fwd, 0], [fwd, 1],
+          [0, -1], [0, 1], [-fwd, 0],
+        ]) {
           add(r0 + dr, f0 + df);
+        }
+      } else {
+        for (let dr = -1; dr <= 1; dr++) {
+          for (let df = -1; df <= 1; df++) {
+            if (dr === 0 && df === 0) continue;
+            add(r0 + dr, f0 + df);
+          }
         }
       }
       if (isBigBoardVariant(variant)) {

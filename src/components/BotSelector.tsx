@@ -18,6 +18,7 @@ import {
   getModifierIncompatibility,
   type ModifierCategory,
 } from '../data/modifiers';
+import { FOURWAY_SEATS, FOURWAY_SEAT_MAP } from '../data/colors';
 import { CHESS_VARIANTS, VARIANT_MAP } from '../data/variants';
 import { CUSTOM_BOT_PRESETS } from '../engine/customBotCompiler';
 import type {
@@ -25,6 +26,9 @@ import type {
   BotProfile,
   ChessVariant,
   CustomBotConfig,
+  FourWayColor,
+  FourWaySeatBots,
+  FourWaySideChoice,
   GameModifierId,
   MatchMode,
   PlaySideChoice,
@@ -42,6 +46,8 @@ interface BotSelectorProps {
   whiteBotId: BotId;
   blackBotId: BotId;
   sideChoice: PlaySideChoice;
+  fourWayBots: FourWaySeatBots;
+  fourWaySideChoice: FourWaySideChoice;
   customBotPrompt: string;
   customBotName: string;
   customBotConfig: CustomBotConfig;
@@ -56,8 +62,12 @@ interface BotSelectorProps {
   onSelectWhiteBot: (id: BotId) => void;
   onSelectBlackBot: (id: BotId) => void;
   onSelectSide: (side: PlaySideChoice) => void;
+  onSelectFourWayBot: (seat: FourWayColor, id: BotId) => void;
+  onSelectFourWaySide: (side: FourWaySideChoice) => void;
   onStartHumanMatch: (botId: BotId, side: PlaySideChoice, targetVariant?: ChessVariant) => void;
   onStartBotVsBotMatch: (whiteId: BotId, blackId: BotId, targetVariant?: ChessVariant) => void;
+  onStartFourWayHumanMatch: (bots: FourWaySeatBots, side: FourWaySideChoice) => void;
+  onStartFourWayBotMatch: (bots: FourWaySeatBots) => void;
 }
 
 const MODIFIER_CATEGORIES: ModifierCategory[] = ['win-condition', 'turn-control', 'piece-rules'];
@@ -121,6 +131,8 @@ export function BotSelector({
   whiteBotId,
   blackBotId,
   sideChoice,
+  fourWayBots,
+  fourWaySideChoice,
   customBotPrompt,
   customBotName,
   customBotConfig,
@@ -135,15 +147,33 @@ export function BotSelector({
   onSelectWhiteBot,
   onSelectBlackBot,
   onSelectSide,
+  onSelectFourWayBot,
+  onSelectFourWaySide,
   onStartHumanMatch,
   onStartBotVsBotMatch,
+  onStartFourWayHumanMatch,
+  onStartFourWayBotMatch,
 }: BotSelectorProps) {
   const [editingSlot, setEditingSlot] = useState<'w' | 'b'>('w');
+  const [editingFwSlot, setEditingFwSlot] = useState<FourWayColor>('l');
   const [activeTab, setActiveTab] = useState<SetupTab>(initialTab);
 
   useEffect(() => {
     setActiveTab(initialTab);
   }, [initialTab]);
+
+  // Keep editingFwSlot pointed at a bot seat (never the user's own seat) in human-vs-bot 4-Way mode
+  useEffect(() => {
+    if (
+      variant === 'fourway' &&
+      matchMode === 'human-vs-bot' &&
+      fourWaySideChoice !== 'random' &&
+      editingFwSlot === fourWaySideChoice
+    ) {
+      const nextBotSeat = FOURWAY_SEATS.find((s) => s.id !== fourWaySideChoice)?.id ?? 'l';
+      setEditingFwSlot(nextBotSeat);
+    }
+  }, [variant, matchMode, fourWaySideChoice, editingFwSlot]);
 
   const resolveBot = (id: BotId, fallback: BotProfile): BotProfile =>
     id === 'custom-ai' ? customBotProfile : BOT_MAP[id] ?? fallback;
@@ -152,8 +182,13 @@ export function BotSelector({
   const whiteBot = resolveBot(whiteBotId, SPECIAL_BOTS[0]);
   const blackBot = resolveBot(blackBotId, SPECIAL_BOTS[1]);
   const activeVariant = VARIANT_MAP[variant];
+  const isFourWay = variant === 'fourway';
 
   const handleCardClick = (id: BotId) => {
+    if (isFourWay) {
+      onSelectFourWayBot(editingFwSlot, id);
+      return;
+    }
     if (matchMode === 'human-vs-bot') {
       onSelectBot(id);
     } else if (editingSlot === 'w') {
@@ -164,6 +199,17 @@ export function BotSelector({
   };
 
   const getSelectionMeta = (id: BotId): { isSelected: boolean; label?: string } => {
+    if (isFourWay) {
+      const assignedSeats = FOURWAY_SEATS.filter((seat) => {
+        if (matchMode === 'human-vs-bot' && fourWaySideChoice === seat.id) return false;
+        return fourWayBots[seat.id] === id;
+      });
+      if (assignedSeats.length === 0) return { isSelected: false };
+      return {
+        isSelected: true,
+        label: assignedSeats.map((s) => s.label).join(' · '),
+      };
+    }
     if (matchMode === 'human-vs-bot') {
       return { isSelected: id === selectedBotId };
     }
@@ -263,7 +309,175 @@ export function BotSelector({
       </div>
 
       {/* Match Setup Summary Banner (always visible so users can start right after choosing bots or modifiers) */}
-      {matchMode === 'human-vs-bot' ? (
+      {isFourWay ? (
+        <div className="pb-6 mb-6 border-b border-[#E8E4DC]/10 space-y-4">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="min-w-0">
+              <div className="text-xs text-[#9C968C] flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                <span style={{ color: activeVariant.accent }}>4-Way Chess</span>
+                <span aria-hidden="true">·</span>
+                <span>14×14 Cross Board · 160 sq</span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {matchMode === 'human-vs-bot'
+                    ? 'You + 3 Bots (Click any bot seat to assign)'
+                    : '4-Bot Free-For-All (Click any seat to assign)'}
+                </span>
+                {activeModifierSummary && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('modifiers')}
+                      className="text-[#C69C53] hover:text-[#E2BC72] underline-offset-2 hover:underline"
+                    >
+                      {modifiers.length} {modifiers.length === 1 ? 'Modifier' : 'Modifiers'}:{' '}
+                      {activeModifierSummary}
+                    </button>
+                  </>
+                )}
+              </div>
+              <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[#F4F0E8] tracking-tight mt-0.5">
+                {matchMode === 'human-vs-bot' ? '4-Way Arena · Play vs 3 Bots' : '4-Way Arena · 4-Bot FFA'}
+              </h1>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 shrink-0">
+              {matchMode === 'human-vs-bot' && (
+                <div
+                  className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-[#201E1B] border border-[#E8E4DC]/10"
+                  role="group"
+                  aria-label="Choose your 4-Way seat"
+                >
+                  {FOURWAY_SEATS.map((seat) => {
+                    const selected = fourWaySideChoice === seat.id;
+                    return (
+                      <button
+                        key={seat.id}
+                        type="button"
+                        onClick={() => onSelectFourWaySide(seat.id)}
+                        className={`px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap flex items-center gap-1.5 ${
+                          selected
+                            ? 'bg-[#C69C53] text-[#161512] font-semibold'
+                            : 'text-[#B8B1A6] hover:text-[#F4F0E8]'
+                        }`}
+                      >
+                        <span
+                          className="w-2.5 h-2.5 rounded-full border border-black/40 shrink-0"
+                          style={{ backgroundColor: seat.swatch }}
+                        />
+                        <span>{seat.label}</span>
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={() => onSelectFourWaySide('random')}
+                    className={`px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap flex items-center gap-1.5 ${
+                      fourWaySideChoice === 'random'
+                        ? 'bg-[#C69C53] text-[#161512] font-semibold'
+                        : 'text-[#B8B1A6] hover:text-[#F4F0E8]'
+                    }`}
+                  >
+                    <Shuffle className="w-3 h-3" />
+                    <span>Random</span>
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() =>
+                  matchMode === 'human-vs-bot'
+                    ? onStartFourWayHumanMatch(fourWayBots, fourWaySideChoice)
+                    : onStartFourWayBotMatch(fourWayBots)
+                }
+                className="px-5 py-2.5 rounded-lg bg-[#81B64C] hover:bg-[#90C55B] text-[#141A0E] font-semibold text-sm flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Play className="w-4 h-4 fill-current" />
+                {matchMode === 'human-vs-bot' ? 'Play 4-Way Chess' : 'Start 4-Way Match'}
+              </button>
+            </div>
+          </div>
+
+          {/* 4 Grayscale Seat Cards: White, Light Grey, Black, Dark Grey */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+            {FOURWAY_SEATS.map((seat) => {
+              const isHumanSeat = matchMode === 'human-vs-bot' && fourWaySideChoice === seat.id;
+              const isEditing = !isHumanSeat && editingFwSlot === seat.id && activeTab === 'setup';
+              const seatBot = resolveBot(fourWayBots[seat.id], STANDARD_BOTS[2]);
+
+              if (isHumanSeat) {
+                return (
+                  <div
+                    key={seat.id}
+                    className="flex items-center gap-3 p-3 rounded-xl border border-[#81B64C]/55 bg-[#24271F] text-left"
+                  >
+                    <div
+                      className="w-10 h-10 rounded-lg border border-black/35 flex items-center justify-center shrink-0 font-mono-tabular text-xs font-bold"
+                      style={{
+                        backgroundColor: seat.swatch,
+                        color: seat.id === 'w' || seat.id === 'l' ? '#181613' : '#F4F0E8',
+                      }}
+                    >
+                      YOU
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#9C968C]">
+                        <span
+                          className="w-2.5 h-2.5 rounded-full border border-black/40 shrink-0"
+                          style={{ backgroundColor: seat.swatch }}
+                        />
+                        <span className="truncate">
+                          {seat.label} · {seat.positionLabel}
+                        </span>
+                      </div>
+                      <div className="text-sm font-semibold text-[#F4F0E8] truncate mt-0.5">
+                        You
+                      </div>
+                      <div className="text-[11px] text-[#81B64C] font-medium">Your Seat</div>
+                    </div>
+                  </div>
+                );
+              }
+
+              return (
+                <button
+                  key={seat.id}
+                  type="button"
+                  onClick={() => {
+                    setEditingFwSlot(seat.id);
+                    setActiveTab('setup');
+                  }}
+                  className={`flex items-center gap-3 p-3 rounded-xl border text-left transition-colors ${
+                    isEditing
+                      ? 'bg-[#2A2621] border-[#C69C53]'
+                      : 'bg-[#1D1B18] border-[#E8E4DC]/12 hover:border-[#E8E4DC]/25'
+                  }`}
+                >
+                  <BotAvatar bot={seatBot} size="sm" />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#9C968C]">
+                      <span
+                        className="w-2.5 h-2.5 rounded-full border border-black/40 shrink-0"
+                        style={{ backgroundColor: seat.swatch }}
+                      />
+                      <span className="truncate">
+                        {seat.label} · {seat.positionLabel}
+                      </span>
+                      {isEditing && <span className="text-[#C69C53] shrink-0">· Selecting</span>}
+                    </div>
+                    <div className="text-sm font-semibold text-[#F4F0E8] truncate mt-0.5">
+                      {seatBot.name}
+                    </div>
+                    <div className="text-xs font-mono-tabular text-[#9C968C]">{seatBot.eloLabel}</div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : matchMode === 'human-vs-bot' ? (
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5 pb-6 mb-6 border-b border-[#E8E4DC]/10">
           <div className="flex items-center gap-4 min-w-0">
             <BotAvatar bot={activeBot} size="lg" />
@@ -577,7 +791,8 @@ export function BotSelector({
                 </p>
               </div>
               <span className="text-xs font-mono-tabular text-[#9C968C] shrink-0">
-                {activeVariant.cols}×{activeVariant.rows} Board · {activeVariant.cols * activeVariant.rows} sq
+                {activeVariant.cols}×{activeVariant.rows} Board ·{' '}
+                {activeVariant.playableSquares ?? activeVariant.cols * activeVariant.rows} sq
               </span>
             </div>
 
@@ -683,16 +898,20 @@ export function BotSelector({
                         <>
                           <Check className="w-3.5 h-3.5" />
                           <span>
-                            {matchMode === 'bot-vs-bot'
-                              ? `Assign to ${editingSlot === 'w' ? 'White' : 'Black'}`
-                              : 'Selected Opponent'}
+                            {isFourWay
+                              ? `Assign to ${FOURWAY_SEAT_MAP[editingFwSlot].label}`
+                              : matchMode === 'bot-vs-bot'
+                                ? `Assign to ${editingSlot === 'w' ? 'White' : 'Black'}`
+                                : 'Selected Opponent'}
                           </span>
                         </>
                       ) : (
                         <span>
-                          {matchMode === 'bot-vs-bot'
-                            ? `Use as ${editingSlot === 'w' ? 'White' : 'Black'} Bot`
-                            : 'Select Custom Bot'}
+                          {isFourWay
+                            ? `Use as ${FOURWAY_SEAT_MAP[editingFwSlot].label} Bot`
+                            : matchMode === 'bot-vs-bot'
+                              ? `Use as ${editingSlot === 'w' ? 'White' : 'Black'} Bot`
+                              : 'Select Custom Bot'}
                         </span>
                       )}
                     </button>

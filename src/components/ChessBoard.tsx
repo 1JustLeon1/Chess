@@ -6,11 +6,13 @@ import {
   getVariantPremoveTargets,
   parseVariantBoard,
 } from '../engine/gameSession';
+import { isFourWayPlayable } from '../engine/fourWayEngine';
 import type {
   AnyPieceSymbol,
   BoardSquare,
   ChessColorId,
   ChessVariant,
+  FourWayColor,
   GameModifierId,
   MoveClassification,
   Premove,
@@ -24,7 +26,9 @@ interface ChessBoardProps {
   modifiers?: GameModifierId[];
   subMovesLeft?: number;
   orientation: Color;
+  fourWayOrientation?: FourWayColor;
   playerColor: Color;
+  fourWayPlayerColor?: FourWayColor;
   isPlayerTurn: boolean;
   isLiveView: boolean;
   isGameOver: boolean;
@@ -48,6 +52,7 @@ interface DragState {
   from: BoardSquare;
   piece: AnyPieceSymbol;
   color: Color;
+  fourWayColor?: FourWayColor;
   startX: number;
   startY: number;
   x: number;
@@ -60,6 +65,33 @@ interface PendingPromotion {
   to: BoardSquare;
   options: AnyPieceSymbol[];
   pieceColor: Color;
+  fourWayColor?: FourWayColor;
+}
+
+function fwDisplayToBoard(visRow: number, visCol: number, orient: FourWayColor): [number, number] {
+  switch (orient) {
+    case 'l':
+      return [visCol, 13 - visRow];
+    case 'b':
+      return [13 - visRow, 13 - visCol];
+    case 'd':
+      return [13 - visCol, visRow];
+    default:
+      return [visRow, visCol];
+  }
+}
+
+function fwBoardToDisplay(r: number, c: number, orient: FourWayColor): [number, number] {
+  switch (orient) {
+    case 'l':
+      return [13 - c, r];
+    case 'b':
+      return [13 - r, 13 - c];
+    case 'd':
+      return [c, 13 - r];
+    default:
+      return [r, c];
+  }
 }
 
 export function ChessBoard({
@@ -68,7 +100,9 @@ export function ChessBoard({
   modifiers = [],
   subMovesLeft = 1,
   orientation,
+  fourWayOrientation = 'w',
   playerColor,
+  fourWayPlayerColor = 'w',
   isPlayerTurn,
   isLiveView,
   isGameOver,
@@ -134,10 +168,10 @@ export function ChessBoard({
 
   // Build quick lookup map square -> piece
   const pieceBySquare = useMemo(() => {
-    const map = new Map<string, { type: AnyPieceSymbol; color: Color }>();
+    const map = new Map<string, { type: AnyPieceSymbol; color: Color; fourWayColor?: FourWayColor }>();
     for (const row of parsed.grid) {
       for (const cell of row) {
-        if (cell) map.set(cell.square, { type: cell.type, color: cell.color });
+        if (cell) map.set(cell.square, { type: cell.type, color: cell.color, fourWayColor: cell.fourWayColor });
       }
     }
     return map;
@@ -186,7 +220,9 @@ export function ChessBoard({
     }
 
     if (allowPremoves) {
-      return new Set(getVariantPremoveTargets(fen, variant, selectedSquare, playerColor, modifiers));
+      return new Set(
+        getVariantPremoveTargets(fen, variant, selectedSquare, playerColor, modifiers, fourWayPlayerColor),
+      );
     }
 
     return new Set();
@@ -202,9 +238,15 @@ export function ChessBoard({
     variant,
     modifiers,
     playerColor,
+    fourWayPlayerColor,
   ]);
 
-  const canSelectColor = (color: Color) => color === playerColor || canControlOpponent;
+  const canSelectPiece = (piece: { color: Color; fourWayColor?: FourWayColor }) => {
+    if (variant === 'fourway') {
+      return piece.fourWayColor === fourWayPlayerColor;
+    }
+    return piece.color === playerColor || canControlOpponent;
+  };
 
   const tryExecuteOrQueue = (from: BoardSquare, to: BoardSquare): boolean => {
     if (!isLiveView || isGameOver || from === to) return false;
@@ -216,7 +258,6 @@ export function ChessBoard({
       if (matches.length === 0) return false;
 
       // Only open promotion picker when there are 2+ distinct promotion choices
-      // (auto-skips picker for no-promotion and random-promotion; shows Q/R for bishop-promotion)
       const promoOptions: AnyPieceSymbol[] = [];
       for (const m of matches) {
         if (m.promotion && !m.isRandomPromo && !promoOptions.includes(m.promotion)) {
@@ -224,8 +265,9 @@ export function ChessBoard({
         }
       }
       if (promoOptions.length > 1) {
-        const pieceColor = pieceBySquare.get(from)?.color ?? playerColor;
-        setPendingPromo({ from, to, options: promoOptions, pieceColor });
+        const src = pieceBySquare.get(from);
+        const pieceColor = src?.color ?? playerColor;
+        setPendingPromo({ from, to, options: promoOptions, pieceColor, fourWayColor: src?.fourWayColor });
         setSelectedSquare(null);
         return true;
       }
@@ -237,7 +279,7 @@ export function ChessBoard({
     }
 
     if (allowPremoves) {
-      const pmTargets = getVariantPremoveTargets(fen, variant, from, playerColor, modifiers);
+      const pmTargets = getVariantPremoveTargets(fen, variant, from, playerColor, modifiers, fourWayPlayerColor);
       if (pmTargets.includes(to)) {
         const isDrop = from.startsWith('drop:');
         const movingPiece = isDrop ? undefined : pieceBySquare.get(from);
@@ -305,8 +347,20 @@ export function ChessBoard({
         if (relX >= 0 && relX <= rect.width && relY >= 0 && relY <= rect.height) {
           const col = Math.min(cols - 1, Math.max(0, Math.floor((relX / rect.width) * cols)));
           const row = Math.min(rows - 1, Math.max(0, Math.floor((relY / rect.height) * rows)));
-          const fileIdx = orientation === 'w' ? col : cols - 1 - col;
-          const rankIdx = orientation === 'w' ? row : rows - 1 - row;
+          let fileIdx: number;
+          let rankIdx: number;
+          if (variant === 'fourway') {
+            const [br, bc] = fwDisplayToBoard(row, col, fourWayOrientation);
+            if (!isFourWayPlayable(br, bc)) {
+              setDrag(null);
+              return;
+            }
+            rankIdx = br;
+            fileIdx = bc;
+          } else {
+            fileIdx = orientation === 'w' ? col : cols - 1 - col;
+            rankIdx = orientation === 'w' ? row : rows - 1 - row;
+          }
           const targetSq = `${parsed.files[fileIdx]}${parsed.ranks[rankIdx]}`;
           if (targetSq !== drag.from) {
             tryExecuteOrQueue(drag.from, targetSq);
@@ -353,7 +407,7 @@ export function ChessBoard({
       }
     }
 
-    if (piece && canSelectColor(piece.color) && (isPlayerTurn || allowPremoves)) {
+    if (piece && canSelectPiece(piece) && (isPlayerTurn || allowPremoves)) {
       setSelectedSquare(sq);
     } else {
       setSelectedSquare(null);
@@ -366,14 +420,12 @@ export function ChessBoard({
     sq: BoardSquare,
     piece: AnyPieceSymbol,
     color: Color,
+    fourWayColor?: FourWayColor,
   ) => {
     if (e.button !== 0 || !isLiveView || isGameOver) return;
-    if (!canSelectColor(color)) return;
+    if (!canSelectPiece({ color, fourWayColor })) return;
     if (!isPlayerTurn && !allowPremoves) return;
 
-    // If a source piece is already selected and `sq` is one of its legal targets
-    // (Fischer castling onto Rook, Swap Castle onto adjacent Rook, or capturing an enemy piece under Puppet Master),
-    // let handleSquareClick execute the move instead of starting a drag on `sq`!
     if (selectedSquare && selectedSquare !== sq && legalTargets.has(sq)) {
       return;
     }
@@ -384,6 +436,7 @@ export function ChessBoard({
       from: sq,
       piece,
       color,
+      fourWayColor,
       startX: e.clientX,
       startY: e.clientY,
       x: e.clientX,
@@ -403,12 +456,18 @@ export function ChessBoard({
   const displayRanks = orientation === 'w' ? parsed.ranks : [...parsed.ranks].reverse();
   const displayFiles = orientation === 'w' ? parsed.files : [...parsed.files].reverse();
 
-  const isBig = parsed.cols === 16;
+  const isFourWay = variant === 'fourway';
+  const isBig = parsed.cols >= 14;
   const isWide = parsed.cols === 16 && parsed.rows === 8;
 
   const promoPosition = useMemo(() => {
     if (!pendingPromo) return null;
     const fIdx = parsed.files.indexOf(pendingPromo.to[0]);
+    const rIdx = parsed.ranks.indexOf(pendingPromo.to.slice(1));
+    if (isFourWay && fIdx >= 0 && rIdx >= 0) {
+      const [visRow, visCol] = fwBoardToDisplay(rIdx, fIdx, fourWayOrientation);
+      return { col: visCol, isTop: visRow < 7 };
+    }
     const col = orientation === 'w' ? fIdx : parsed.cols - 1 - fIdx;
     const topRank = String(parsed.rows);
     const targetRank = pendingPromo.to.slice(1);
@@ -416,7 +475,7 @@ export function ChessBoard({
       (orientation === 'w' && targetRank === topRank) ||
       (orientation === 'b' && targetRank === '1');
     return { col, isTop };
-  }, [pendingPromo, orientation, parsed.files, parsed.cols, parsed.rows]);
+  }, [pendingPromo, orientation, fourWayOrientation, isFourWay, parsed.files, parsed.ranks, parsed.cols, parsed.rows]);
 
   const pieceColorFor = (c: Color): ChessColorId => (c === 'w' ? whitePieceColor : blackPieceColor);
   const colPct = 100 / parsed.cols;
@@ -424,24 +483,38 @@ export function ChessBoard({
 
   const brilliantGeo = useMemo(() => {
     if (!brilliantAnim) return null;
-    const toFileIdx = displayFiles.indexOf(brilliantAnim.to[0]);
-    const toRankIdx = displayRanks.indexOf(brilliantAnim.to.slice(1));
-    if (toFileIdx < 0 || toRankIdx < 0) return null;
-    const fromFileIdx = displayFiles.indexOf(brilliantAnim.from[0]);
-    const fromRankIdx = displayRanks.indexOf(brilliantAnim.from.slice(1));
+    let toRow: number;
+    let toCol: number;
+    let fromRow: number;
+    let fromCol: number;
+    if (isFourWay) {
+      const tF = parsed.files.indexOf(brilliantAnim.to[0]);
+      const tR = parsed.ranks.indexOf(brilliantAnim.to.slice(1));
+      if (tF < 0 || tR < 0) return null;
+      [toRow, toCol] = fwBoardToDisplay(tR, tF, fourWayOrientation);
+      const fF = parsed.files.indexOf(brilliantAnim.from[0]);
+      const fR = parsed.ranks.indexOf(brilliantAnim.from.slice(1));
+      [fromRow, fromCol] = fF >= 0 && fR >= 0 ? fwBoardToDisplay(fR, fF, fourWayOrientation) : [toRow, toCol];
+    } else {
+      toCol = displayFiles.indexOf(brilliantAnim.to[0]);
+      toRow = displayRanks.indexOf(brilliantAnim.to.slice(1));
+      if (toCol < 0 || toRow < 0) return null;
+      fromCol = displayFiles.indexOf(brilliantAnim.from[0]);
+      fromRow = displayRanks.indexOf(brilliantAnim.from.slice(1));
+    }
     const pieceStepPct = isBig ? 108.7 : 116.3;
-    const dxPct = fromFileIdx >= 0 ? Math.round((fromFileIdx - toFileIdx) * pieceStepPct) : 0;
-    const dyPct = fromRankIdx >= 0 ? Math.round((fromRankIdx - toRankIdx) * pieceStepPct) : 0;
+    const dxPct = fromCol >= 0 ? Math.round((fromCol - toCol) * pieceStepPct) : 0;
+    const dyPct = fromRow >= 0 ? Math.round((fromRow - toRow) * pieceStepPct) : 0;
     const stepMs = isBig ? 36 : parsed.size === 4 ? 105 : 64;
     return {
       key: brilliantAnim.key,
-      toRow: toRankIdx,
-      toCol: toFileIdx,
+      toRow,
+      toCol,
       dxPct,
       dyPct,
       stepMs,
     };
-  }, [brilliantAnim, displayFiles, displayRanks, parsed.size, isBig]);
+  }, [brilliantAnim, displayFiles, displayRanks, parsed.size, parsed.files, parsed.ranks, isBig, isFourWay, fourWayOrientation]);
 
   const isBrilliantMove = showMoveRatings && lastMove?.classification === 'brilliant';
 
@@ -449,9 +522,11 @@ export function ChessBoard({
     <div
       ref={boardRef}
       onContextMenu={handleContextMenu}
-      className={`relative ${isWide ? 'aspect-[2/1]' : 'aspect-square'} w-full rounded-lg overflow-hidden select-none touch-none border border-[#E8E4DC]/12 shadow-[0_14px_38px_rgba(0,0,0,0.5)] ${
-        brilliantGeo ? 'brilliant-board-impact' : ''
-      }`}
+      className={`relative ${isWide ? 'aspect-[2/1]' : 'aspect-square'} w-full rounded-lg overflow-hidden select-none touch-none ${
+        isFourWay
+          ? 'bg-[#1A1815] border border-[#E8E4DC]/10 shadow-[0_14px_38px_rgba(0,0,0,0.45)]'
+          : 'border border-[#E8E4DC]/12 shadow-[0_14px_38px_rgba(0,0,0,0.5)]'
+      } ${brilliantGeo ? 'brilliant-board-impact' : ''}`}
       role="grid"
       aria-label="Chessboard"
     >
@@ -462,13 +537,35 @@ export function ChessBoard({
           gridTemplateRows: `repeat(${parsed.rows}, minmax(0, 1fr))`,
         }}
       >
-        {displayRanks.map((rank, rowIdx) =>
-          displayFiles.map((file, colIdx) => {
-            const sq = `${file}${rank}`;
-            const fileNum = parsed.files.indexOf(file);
-            const rankNum = parseInt(rank, 10);
-            const isLight = (fileNum + rankNum) % 2 === 1;
+        {Array.from({ length: parsed.rows }).map((_, rowIdx) =>
+          Array.from({ length: parsed.cols }).map((__, colIdx) => {
+            let file: string;
+            let rank: string;
+            let isLight: boolean;
 
+            if (isFourWay) {
+              const [br, bc] = fwDisplayToBoard(rowIdx, colIdx, fourWayOrientation);
+              if (!isFourWayPlayable(br, bc)) {
+                return (
+                  <div
+                    key={`void-${rowIdx}-${colIdx}`}
+                    aria-hidden="true"
+                    className="bg-transparent pointer-events-none"
+                  />
+                );
+              }
+              file = parsed.files[bc];
+              rank = parsed.ranks[br];
+              isLight = (br + bc) % 2 === 1;
+            } else {
+              file = displayFiles[colIdx];
+              rank = displayRanks[rowIdx];
+              const fileNum = parsed.files.indexOf(file);
+              const rankNum = parseInt(rank, 10);
+              isLight = (fileNum + rankNum) % 2 === 1;
+            }
+
+            const sq = `${file}${rank}`;
             const piece = pieceBySquare.get(sq);
             const isSelected = selectedSquare === sq;
             const isLastFrom = lastMove?.from === sq;
@@ -495,13 +592,13 @@ export function ChessBoard({
                 data-square={sq}
                 onClick={() => handleSquareClick(sq)}
                 onPointerDown={(e) => {
-                  if (piece) handlePiecePointerDown(e, sq, piece.type, piece.color);
+                  if (piece) handlePiecePointerDown(e, sq, piece.type, piece.color, piece.fourWayColor);
                 }}
                 className={`relative flex items-center justify-center ${
                   isLegalTarget
                     ? 'cursor-pointer'
                     : piece &&
-                        canSelectColor(piece.color) &&
+                        canSelectPiece(piece) &&
                         isLiveView &&
                         !isGameOver &&
                         (isPlayerTurn || allowPremoves)
@@ -608,8 +705,10 @@ export function ChessBoard({
                     <ChessPiece
                       type={piece.type}
                       color={piece.color}
+                      fourWayColor={piece.fourWayColor}
                       colorId={pieceColorFor(piece.color)}
                       brightness={colorBrightness}
+                      backrooms={variant === 'backrooms'}
                     />
                   </div>
                 )}
@@ -715,8 +814,10 @@ export function ChessBoard({
                 <ChessPiece
                   type={p}
                   color={pendingPromo.pieceColor}
+                  fourWayColor={pendingPromo.fourWayColor}
                   colorId={pieceColorFor(pendingPromo.pieceColor)}
                   brightness={colorBrightness}
+                  backrooms={variant === 'backrooms'}
                 />
               </button>
             ))}
@@ -735,8 +836,10 @@ export function ChessBoard({
           <ChessPiece
             type={drag.piece}
             color={drag.color}
+            fourWayColor={drag.fourWayColor}
             colorId={pieceColorFor(drag.color)}
             brightness={colorBrightness}
+            backrooms={variant === 'backrooms'}
           />
         </div>
       )}

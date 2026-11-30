@@ -11,6 +11,11 @@ import type { PieceSymbol } from 'chess.js';
 import { DEFAULT_CUSTOM_BOT_PROMPT, compileCustomBotPrompt } from './customBotCompiler';
 import { generateCheatMove } from './cheatGpt';
 import {
+  FourWayEngine,
+  analyzeFourWayMove,
+  chooseFourWayBotMove,
+} from './fourWayEngine';
+import {
   FastChessEngine,
   FLAG_ADJ_CASTLE,
   FLAG_CAPTURE,
@@ -214,11 +219,17 @@ function filterRepetitionMoves8x8(
   return pool.map((a) => a.item);
 }
 
-function pieceVal8x8(pieceType: number, isRoyalQueen: boolean): number {
+const BACKROOMS_PIECE_VALUES = [0, 130, 490, 295, 575, 695, 10000];
+const BACKROOMS_N_DIRS = [-34, -33, -31, -30, -18, -14, 14, 18, 30, 31, 33, 34];
+const BACKROOMS_WK_DIRS = [-17, -16, -15, -1, 1, 16];
+const BACKROOMS_BK_DIRS = [15, 16, 17, -1, 1, -16];
+
+function pieceVal8x8(pieceType: number, isRoyalQueen: boolean, isBackrooms = false): number {
   if (isRoyalQueen) {
     if (pieceType === 6) return 160;
     if (pieceType === 5) return 10000;
   }
+  if (isBackrooms) return BACKROOMS_PIECE_VALUES[pieceType] ?? 0;
   return PIECE_VALUES[pieceType] ?? 0;
 }
 
@@ -246,9 +257,10 @@ function findLowestAttacker8x8(
   const b = engine.board;
   const maxStep = engine.hasMod('max-range-3') ? 3 : 7;
   const isRQ = engine.hasMod('queen-is-royal');
+  const isBackrooms = engine.variant === 'backrooms';
   let best: { pieceType: number; sq: number } | null = null;
   const consider = (pieceType: number, sq: number) => {
-    if (!best || pieceVal8x8(pieceType, isRQ) < pieceVal8x8(best.pieceType, isRQ)) {
+    if (!best || pieceVal8x8(pieceType, isRQ, isBackrooms) < pieceVal8x8(best.pieceType, isRQ, isBackrooms)) {
       best = { pieceType, sq };
     }
   };
@@ -260,17 +272,29 @@ function findLowestAttacker8x8(
     const s = targetSq + pOff + df;
     if ((s & 0x88) === 0 && b[s] === pawn) consider(1, s);
   }
+  if (isBackrooms) {
+    const f1 = targetSq + pOff;
+    if ((f1 & 0x88) === 0 && b[f1] === pawn) consider(1, f1);
+    const b1 = targetSq - pOff;
+    if ((b1 & 0x88) === 0 && b[b1] === pawn) consider(1, b1);
+    const f2 = targetSq + pOff * 2;
+    const startRow = bySide === 1 ? 6 : 1;
+    if ((f2 & 0x88) === 0 && (f2 >> 4) === startRow && b[f2] === pawn && b[f1] === 0) {
+      consider(1, f2);
+    }
+  }
 
   // Knight
   const knight = bySide === 1 ? 2 : -2;
-  const kDirs = [-33, -31, -18, -14, 14, 18, 31, 33];
+  const kDirs = isBackrooms ? BACKROOMS_N_DIRS : [-33, -31, -18, -14, 14, 18, 31, 33];
   for (const d of kDirs) {
     const s = targetSq + d;
     if ((s & 0x88) === 0 && b[s] === knight) consider(2, s);
   }
 
-  // Diagonal sliders (Bishop / Queen)
+  // Diagonal rays
   const bishop = bySide === 1 ? 3 : -3;
+  const rook = bySide === 1 ? 4 : -4;
   const queen = bySide === 1 ? 5 : -5;
   for (const d of [-17, -15, 15, 17]) {
     let s = targetSq + d;
@@ -278,8 +302,14 @@ function findLowestAttacker8x8(
     while ((s & 0x88) === 0 && step <= maxStep) {
       const p = b[s];
       if (p !== 0) {
-        if (p === bishop) consider(3, s);
-        else if (p === queen) consider(5, s);
+        if (isBackrooms) {
+          if (p === bishop && step !== 2) consider(3, s);
+          else if (step === 1 && p === rook) consider(4, s);
+          else if (step === 1 && p === queen) consider(5, s);
+        } else {
+          if (p === bishop) consider(3, s);
+          else if (p === queen) consider(5, s);
+        }
         break;
       }
       s += d;
@@ -287,8 +317,7 @@ function findLowestAttacker8x8(
     }
   }
 
-  // Orthogonal sliders (Rook / Queen)
-  const rook = bySide === 1 ? 4 : -4;
+  // Orthogonal rays (Rook / Queen)
   for (const d of [-16, -1, 1, 16]) {
     let s = targetSq + d;
     let step = 1;
@@ -304,9 +333,12 @@ function findLowestAttacker8x8(
     }
   }
 
-  // King
+  // King (Backrooms: look outward using opposite-side offsets!)
   const king = bySide === 1 ? 6 : -6;
-  for (const d of [-17, -16, -15, -1, 1, 15, 16, 17]) {
+  const kingLookDirs = isBackrooms
+    ? (bySide === 1 ? BACKROOMS_BK_DIRS : BACKROOMS_WK_DIRS)
+    : [-17, -16, -15, -1, 1, 15, 16, 17];
+  for (const d of kingLookDirs) {
     const s = targetSq + d;
     if ((s & 0x88) === 0 && b[s] === king) consider(6, s);
   }
@@ -322,6 +354,7 @@ function getDirectAttackedEnemies8x8(
 ): Array<{ pieceType: number; sq: number }> {
   const b = engine.board;
   const maxStep = engine.hasMod('max-range-3') ? 3 : 7;
+  const isBackrooms = engine.variant === 'backrooms';
   const moverPiece = Math.abs(b[fromSq]);
   const targets: Array<{ pieceType: number; sq: number }> = [];
   if (moverPiece === 0) return targets;
@@ -339,15 +372,68 @@ function getDirectAttackedEnemies8x8(
       const s = fromSq + pOff + df;
       if ((s & 0x88) === 0) pushIfEnemy(s);
     }
+    if (isBackrooms) {
+      const f1 = fromSq + pOff;
+      if ((f1 & 0x88) === 0) {
+        if (b[f1] !== 0) {
+          pushIfEnemy(f1);
+        } else {
+          const startRow = moverSide === 1 ? 6 : 1;
+          if ((fromSq >> 4) === startRow) {
+            const f2 = f1 + pOff;
+            if ((f2 & 0x88) === 0) pushIfEnemy(f2);
+          }
+        }
+      }
+      const b1 = fromSq - pOff;
+      if ((b1 & 0x88) === 0) pushIfEnemy(b1);
+    }
   } else if (moverPiece === 2) {
-    for (const d of [-33, -31, -18, -14, 14, 18, 31, 33]) {
+    const kDirs = isBackrooms ? BACKROOMS_N_DIRS : [-33, -31, -18, -14, 14, 18, 31, 33];
+    for (const d of kDirs) {
       const s = fromSq + d;
       if ((s & 0x88) === 0) pushIfEnemy(s);
     }
   } else if (moverPiece === 6) {
-    for (const d of [-17, -16, -15, -1, 1, 15, 16, 17]) {
+    const kingDirs = isBackrooms
+      ? (moverSide === 1 ? BACKROOMS_WK_DIRS : BACKROOMS_BK_DIRS)
+      : [-17, -16, -15, -1, 1, 15, 16, 17];
+    for (const d of kingDirs) {
       const s = fromSq + d;
       if ((s & 0x88) === 0) pushIfEnemy(s);
+    }
+  } else if (isBackrooms) {
+    if (moverPiece === 3) {
+      for (const d of [-17, -15, 15, 17]) {
+        let s = fromSq + d;
+        let step = 1;
+        while ((s & 0x88) === 0 && step <= maxStep) {
+          if (b[s] !== 0) {
+            if (step !== 2) pushIfEnemy(s);
+            break;
+          }
+          s += d;
+          step++;
+        }
+      }
+    } else {
+      // Backrooms Rook (4) & Queen (5): orthogonal rays + 1-step diagonal attacks
+      for (const d of [-16, -1, 1, 16]) {
+        let s = fromSq + d;
+        let step = 1;
+        while ((s & 0x88) === 0 && step <= maxStep) {
+          if (b[s] !== 0) {
+            pushIfEnemy(s);
+            break;
+          }
+          s += d;
+          step++;
+        }
+      }
+      for (const d of [-17, -15, 15, 17]) {
+        const s = fromSq + d;
+        if ((s & 0x88) === 0) pushIfEnemy(s);
+      }
     }
   } else {
     const dirs =
@@ -419,15 +505,16 @@ function evaluateSacrificeAndTactics(
   }
 
   const isRQ = engine.hasMod('queen-is-royal');
+  const isBackrooms = engine.variant === 'backrooms';
   const destSq = resolveMoveDest8x8(engine, from, to, flags, side);
   const pieceOnDest = Math.abs(engine.board[destSq]);
   const givesCheck = engine.isInCheck(-side);
   const enemyAtt = findLowestAttacker8x8(engine, destSq, -side);
-  const enemyLowestAttacker = enemyAtt ? pieceVal8x8(enemyAtt.pieceType, isRQ) : 0;
+  const enemyLowestAttacker = enemyAtt ? pieceVal8x8(enemyAtt.pieceType, isRQ, isBackrooms) : 0;
   const friendlyDefended = engine.isSquareAttacked(destSq, side);
 
-  const movedVal = pieceVal8x8(pieceOnDest, isRQ);
-  const capVal = pieceVal8x8(capturedPiece, isRQ);
+  const movedVal = pieceVal8x8(pieceOnDest, isRQ, isBackrooms);
+  const capVal = pieceVal8x8(capturedPiece, isRQ, isBackrooms);
 
   // Under Royal Queen, the Queen is royal (never a capturable sacrifice), while the King is a ~160cp piece
   const isSacCandidatePiece = isRQ ? pieceOnDest >= 2 && pieceOnDest <= 4 : pieceOnDest >= 2 && pieceOnDest <= 5;
@@ -459,9 +546,9 @@ function evaluateSacrificeAndTactics(
         const absP = Math.abs(p);
         const ownSacable = p * side > 0 && (isRQ ? absP >= 2 && absP <= 4 : absP >= 2 && absP <= 5);
         if (ownSacable) {
-          const val = pieceVal8x8(absP, isRQ);
+          const val = pieceVal8x8(absP, isRQ, isBackrooms);
           const att = findLowestAttacker8x8(engine, sq, -side);
-          const attVal = att ? pieceVal8x8(att.pieceType, isRQ) : 0;
+          const attVal = att ? pieceVal8x8(att.pieceType, isRQ, isBackrooms) : 0;
           if (att && (attVal < val - 150 || !engine.isSquareAttacked(sq, side))) {
             if (val - capVal >= 180 && val - capVal > sacValue) {
               isSacrifice = true;
@@ -667,6 +754,35 @@ function filterRepetitionMovesTinyhouse(
   return pool.map((a) => a.item);
 }
 
+function avoidImmediateStalemateTinyhouse(
+  th: TinyhouseEngine,
+  root: ThRootMoveEval[],
+  botId: BotId,
+): ThRootMoveEval[] {
+  if (root.length <= 1 || botId === 'draw-fish') return root;
+  const moverSide = th.turn;
+  const bestScore = root[0].score;
+  // Losing bots may accept a stalemate draw swindle; equal/winning bots (and worst-fish) evade stalemate.
+  if (botId !== 'worst-fish' && bestScore < -150) return root;
+
+  const nonStalemate: ThRootMoveEval[] = [];
+  for (const item of root) {
+    let deliversStalemate = false;
+    if (th.makeMove(item.move)) {
+      if (!th.isTerminalWin(moverSide) && th.turn !== moverSide) {
+        const oppLegal = th.generateLegalMoves();
+        if (oppLegal.length === 0 && (th.isNoCheckMode() || !th.isInCheck(-moverSide))) {
+          deliversStalemate = true;
+        }
+      }
+      th.popRepetition();
+      th.unmakeMove(item.move);
+    }
+    if (!deliversStalemate) nonStalemate.push(item);
+  }
+  return nonStalemate.length > 0 ? nonStalemate : root;
+}
+
 function findLowestAttackerTinyhouse(
   th: TinyhouseEngine,
   targetSq: number,
@@ -830,7 +946,11 @@ function evaluateTinyhouseSacrifice(th: TinyhouseEngine, move: number, side: num
   if (givesCheck) tacticBonus += 60;
   if (isDrop) tacticBonus += 25;
   const oppMoves = th.generateLegalMoves();
-  if (oppMoves.length <= 2) tacticBonus += 75; // Stalemate/checkmate squeeze!
+  if (oppMoves.length === 0 && !givesCheck && !th.isNoCheckMode()) {
+    tacticBonus -= 500;
+  } else if (oppMoves.length <= 2 && (oppMoves.length > 0 || givesCheck)) {
+    tacticBonus += 75; // Checkmate squeeze!
+  }
 
   th.popRepetition();
   th.unmakeMove(move);
@@ -866,9 +986,13 @@ function evaluateTinyhouseAggression(th: TinyhouseEngine, move: number, side: nu
   const dist = Math.max(Math.abs((to >> 2) - ekR), Math.abs((to & 3) - ekF));
   score += (3 - dist) * 30;
 
-  // Squeeze opponent's mobility (remember: stalemate WINS in Tiny House!)
+  // Squeeze opponent's mobility without accidentally stalemating (stalemate is a draw)
   const oppLegalCount = th.generateLegalMoves().length;
-  score += Math.max(0, 12 - oppLegalCount) * 16;
+  if (oppLegalCount === 0 && !th.isInCheck(-side) && !th.isNoCheckMode()) {
+    score -= 600;
+  } else {
+    score += Math.max(0, 12 - oppLegalCount) * 16;
+  }
 
   th.popRepetition();
   th.unmakeMove(move);
@@ -894,8 +1018,9 @@ function chooseTinyhouseBotMove(
 
   switch (botId) {
     case 'elo-100': {
-      const root = th.searchAllRootMoves(1, 50);
-      if (root.length === 0) return null;
+      const raw = th.searchAllRootMoves(1, 50);
+      if (raw.length === 0) return null;
+      const root = avoidImmediateStalemateTinyhouse(th, raw, botId);
       // Very low Elo often misses immediate King captures in Capture-the-King mode!
       if (isCaptureKing && root.length > 1 && Math.random() < 0.75) {
         const nonKingCaps = root.filter((r) => r.score < TH_MATE_SCORE - 200);
@@ -914,8 +1039,9 @@ function chooseTinyhouseBotMove(
     }
 
     case 'elo-500': {
-      const root = th.searchAllRootMoves(1, 70);
-      if (root.length === 0) return null;
+      const raw = th.searchAllRootMoves(1, 70);
+      if (raw.length === 0) return null;
+      const root = avoidImmediateStalemateTinyhouse(th, raw, botId);
       if (isCaptureKing && root.length > 1 && Math.random() < 0.3) {
         const nonKingCaps = root.filter((r) => r.score < TH_MATE_SCORE - 200);
         if (nonKingCaps.length > 0) {
@@ -930,7 +1056,11 @@ function chooseTinyhouseBotMove(
     case 'elo-1000': {
       const raw = th.searchAllRootMoves(2 + extraDepth, 130);
       if (raw.length === 0) return null;
-      const root = filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId);
+      const root = avoidImmediateStalemateTinyhouse(
+        th,
+        filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId),
+        botId,
+      );
       const chosen = pickWithNoise(root, 150, TH_MATE_SCORE);
       return { kind: 'normal', uci: chosen.uci, evalAfter: scoreToEval(chosen.scoreWhite, chosen.mate) };
     }
@@ -938,7 +1068,11 @@ function chooseTinyhouseBotMove(
     case 'elo-1500': {
       const raw = th.searchAllRootMoves(3 + extraDepth, 210);
       if (raw.length === 0) return null;
-      const root = filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId);
+      const root = avoidImmediateStalemateTinyhouse(
+        th,
+        filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId),
+        botId,
+      );
       const chosen = pickWithNoise(root, 65, TH_MATE_SCORE);
       return { kind: 'normal', uci: chosen.uci, evalAfter: scoreToEval(chosen.scoreWhite, chosen.mate) };
     }
@@ -946,7 +1080,11 @@ function chooseTinyhouseBotMove(
     case 'elo-2000': {
       const raw = th.searchAllRootMoves(4 + extraDepth, 320);
       if (raw.length === 0) return null;
-      const root = filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId);
+      const root = avoidImmediateStalemateTinyhouse(
+        th,
+        filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId),
+        botId,
+      );
       const chosen = pickWithNoise(root, 22, TH_MATE_SCORE);
       return { kind: 'normal', uci: chosen.uci, evalAfter: scoreToEval(chosen.scoreWhite, chosen.mate) };
     }
@@ -954,7 +1092,11 @@ function chooseTinyhouseBotMove(
     case 'elo-2500': {
       const raw = th.searchAllRootMoves(5 + extraDepth, 500);
       if (raw.length === 0) return null;
-      const root = filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId);
+      const root = avoidImmediateStalemateTinyhouse(
+        th,
+        filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId),
+        botId,
+      );
       const chosen = pickWithNoise(root, 8, TH_MATE_SCORE);
       return { kind: 'normal', uci: chosen.uci, evalAfter: scoreToEval(chosen.scoreWhite, chosen.mate) };
     }
@@ -962,7 +1104,11 @@ function chooseTinyhouseBotMove(
     case 'stockfish': {
       const raw = th.searchAllRootMoves(6 + extraDepth, 760);
       if (raw.length === 0) return null;
-      const root = filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId);
+      const root = avoidImmediateStalemateTinyhouse(
+        th,
+        filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId),
+        botId,
+      );
       const best = root[0];
       return { kind: 'normal', uci: best.uci, evalAfter: scoreToEval(best.scoreWhite, best.mate) };
     }
@@ -970,7 +1116,11 @@ function chooseTinyhouseBotMove(
     case 'mr-brilliant': {
       const raw = th.searchAllRootMoves(5 + extraDepth, 560);
       if (raw.length === 0) return null;
-      const root = filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId);
+      const root = avoidImmediateStalemateTinyhouse(
+        th,
+        filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId),
+        botId,
+      );
       const bestScore = root[0].score;
       const candidates = root.filter((r) =>
         bestScore > TH_MATE_SCORE - 200 ? r.score >= bestScore : bestScore - r.score <= 55,
@@ -992,7 +1142,11 @@ function chooseTinyhouseBotMove(
     case 'the-sinister': {
       const raw = th.searchAllRootMoves(5 + extraDepth, 560);
       if (raw.length === 0) return null;
-      const root = filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId);
+      const root = avoidImmediateStalemateTinyhouse(
+        th,
+        filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId),
+        botId,
+      );
       const bestScore = root[0].score;
       const candidates = root.filter((r) =>
         bestScore > TH_MATE_SCORE - 200 ? r.score >= bestScore : bestScore - r.score <= 48,
@@ -1035,7 +1189,7 @@ function chooseTinyhouseBotMove(
           } else {
             const oppMoves = th.generateLegalMoves();
             if (oppMoves.length === 0 && !isCaptureKing && !isExtinction) {
-              goal -= 2_000_000;
+              goal -= th.isInCheck(-side) ? 2_000_000 : 600_000;
             } else if (isCaptureKing) {
               const myKingSq = side === 1 ? th.wkSq : th.bkSq;
               if (myKingSq >= 0 && th.isSquareAttacked(myKingSq, -side)) {
@@ -1093,7 +1247,11 @@ function chooseTinyhouseBotMove(
       }
       const raw = th.searchAllRootMoves(2, 110);
       if (raw.length === 0) return null;
-      const root = filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId);
+      const root = avoidImmediateStalemateTinyhouse(
+        th,
+        filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId),
+        botId,
+      );
       const chosen = pickWithNoise(root, 200, TH_MATE_SCORE);
       return { kind: 'normal', uci: chosen.uci, evalAfter: scoreToEval(chosen.scoreWhite, chosen.mate) };
     }
@@ -1114,7 +1272,14 @@ function chooseTinyhouseBotMove(
       const depth = cfg.targetElo >= 2500 ? 5 : cfg.targetElo >= 1600 ? 4 : cfg.targetElo >= 900 ? 3 : 2;
       const raw = th.searchAllRootMoves(depth, 240);
       if (raw.length === 0) return null;
-      const root = cfg.targetQuality === 'draw' ? raw : filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId);
+      const root =
+        cfg.targetQuality === 'draw'
+          ? raw
+          : avoidImmediateStalemateTinyhouse(
+              th,
+              filterRepetitionMovesTinyhouse(th, raw, seenPositions, botId),
+              botId,
+            );
       const picked = selectCustomMoveGeneric(root, cfg, TH_MATE_SCORE, (cand) => {
         let bonus = 0;
         const isCap = thMoveIsCapture(cand.move);
@@ -2374,7 +2539,12 @@ export function chooseBotMove(
   subMovesLeft?: number,
   bigEngine?: BigBoardEngine,
   customConfig?: CustomBotConfig,
+  fwEngine?: FourWayEngine,
 ): BotMoveResponse | null {
+  if (variant === 'fourway') {
+    const fw = fwEngine ?? new FourWayEngine();
+    return chooseFourWayBotMove(fw, fen, botId, modifiers, customConfig);
+  }
   if (variant === 'tinyhouse') {
     const th = thEngine ?? new TinyhouseEngine();
     return chooseTinyhouseBotMove(th, fen, botId, historyFens, modifiers, subMovesLeft, customConfig);
@@ -3102,13 +3272,12 @@ function explainBrilliantWhyTinyhouse(
   const givesCheck = !probe.isNoCheckMode() && probe.isInCheck(-moverSide);
   const oppAfter = probe.turn !== moverSide ? probe.generateLegalMoves() : [1];
   const isImmediateWin =
-    probe.isTerminalWin(moverSide) || (!probe.isNoCheckMode() && oppAfter.length === 0);
+    probe.isTerminalWin(moverSide) || (!probe.isNoCheckMode() && givesCheck && oppAfter.length === 0);
 
   if (isImmediateWin) {
-    const winWord = givesCheck ? 'delivers checkmate' : 'seals a winning stalemate';
     return {
-      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} ${winWord} with ${pSan}!`,
-      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} immediately ${winWord} with ${pSan}!`,
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} delivers checkmate with ${pSan}!`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} immediately delivers checkmate with ${pSan}!`,
     };
   }
 
@@ -3143,8 +3312,8 @@ function explainBrilliantWhyTinyhouse(
   if (refBest.score > TH_MATE_SCORE - 200) {
     const mNum = refBest.mate ? Math.abs(refBest.mate) : 2;
     return {
-      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} forces a win in ${mNum} with ${pSan}!`,
-      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} forces checkmate or winning stalemate in ${mNum} starting with ${pSan}!`,
+      shortWhy: `If ${oppLbl} takes the ${sacPieceName}, ${moverLbl} forces checkmate in ${mNum} with ${pSan}!`,
+      detailWhy: `If ${oppLbl} takes the ${sacPieceName} on ${sacSqAlg} (${acceptSan}), ${moverLbl} forces checkmate in ${mNum} starting with ${pSan}!`,
     };
   }
 
@@ -3247,18 +3416,19 @@ function analyzeTinyhouseMove(
         }
       }
 
-      if (oppLegal.length === 0 && !th.isNoCheckMode()) {
+      if (oppLegal.length === 0 && givesCheck && !th.isNoCheckMode()) {
         th.popRepetition();
         th.unmakeMove(matchedMove);
-        const winKind = givesCheck ? 'Checkmate' : 'Winning Stalemate';
         return {
           classification: 'best',
           evalAfter: { cp: moverSide === 1 ? TH_MATE_SCORE : -TH_MATE_SCORE, mate: 0 },
-          comment: `${san} delivers ${winKind}!`,
-          detailedExplanation: givesCheck
-            ? `${actionPhrase}, delivering immediate checkmate on ${toSquare}! ${oppLbl}'s King has no escape squares.`
-            : `${actionPhrase}, sealing a winning stalemate on ${toSquare}! In Tiny House Chess, leaving ${oppLbl} with zero legal moves wins the game.`,
+          comment: `${san} delivers Checkmate!`,
+          detailedExplanation: `${actionPhrase}, delivering immediate checkmate on ${toSquare}! ${oppLbl}'s King has no escape squares.`,
         };
+      }
+
+      if (oppLegal.length === 0) {
+        actionPhrase += ', resulting in a draw by stalemate';
       }
 
       th.popRepetition();
@@ -3316,7 +3486,10 @@ function analyzeTinyhouseMove(
     }
     afterPvSan.push(s);
     pvProbe.makeMove(lm);
-    if (pvProbe.isTerminalLoss(pvProbe.turn) || pvProbe.generateLegalMoves().length === 0) {
+    if (
+      pvProbe.isTerminalLoss(pvProbe.turn) ||
+      (!pvProbe.isNoCheckMode() && pvProbe.isInCheck(pvProbe.turn) && pvProbe.generateLegalMoves().length === 0)
+    ) {
       afterMateSq = thSqToAlg(thMoveTo(lm));
       break;
     }
@@ -3340,7 +3513,7 @@ function analyzeTinyhouseMove(
   const mateMovesAbs = evalAfter.mate !== null ? Math.abs(evalAfter.mate) : null;
 
   const mateClause = moverWins && mateMovesAbs
-    ? `forcing a win (checkmate or stalemate) in ${mateMovesAbs}${afterMateSq ? ` on ${afterMateSq}` : ''}`
+    ? `forcing checkmate in ${mateMovesAbs}${afterMateSq ? ` on ${afterMateSq}` : ''}`
     : '';
   const forkClause =
     forkTargets.length >= 2
@@ -3491,7 +3664,7 @@ function analyzeTinyhouseMove(
   }
 
   const blunderReason = oppWins && mateMovesAbs
-    ? `It walks straight into a forced defeat (checkmate or stalemate) in ${mateMovesAbs}${afterMateSq ? ` on ${afterMateSq}` : ''}!`
+    ? `It walks straight into forced checkmate in ${mateMovesAbs}${afterMateSq ? ` on ${afterMateSq}` : ''}!`
     : firstReplyDetail
       ? `Now ${firstReplyDetail}, swinging the evaluation from ${formatEvalReadable(evalBefore)} to ${formatEvalReadable(evalAfter)}.`
       : `It drops the evaluation from ${formatEvalReadable(evalBefore)} to ${formatEvalReadable(evalAfter)}.`;
@@ -3522,10 +3695,12 @@ function detectPinOrSkewer8x8(
   const pieceType = Math.abs(b[fromSq]);
   if (pieceType !== 3 && pieceType !== 4 && pieceType !== 5) return null;
   const maxStep = engine.hasMod('max-range-3') ? 3 : 7;
+  const isBackrooms = engine.variant === 'backrooms';
+  const isRQ = engine.hasMod('queen-is-royal');
   const dirs =
     pieceType === 3
       ? [-17, -15, 15, 17]
-      : pieceType === 4
+      : pieceType === 4 || (isBackrooms && pieceType === 5)
         ? [-16, 16, -1, 1]
         : [-17, -15, 15, 17, -16, 16, -1, 1];
 
@@ -3538,28 +3713,30 @@ function detectPinOrSkewer8x8(
       const p = b[sq];
       if (p !== 0) {
         if (p * moverSide > 0) break; // blocked by own piece
+        // Backrooms Bishop cannot attack or pin a piece standing at distance 2
+        if (isBackrooms && pieceType === 3 && step === 2) break;
         const t = Math.abs(p);
         if (!front) {
           front = { type: t, sq };
         } else {
-          const backVal = t === 6 ? 20000 : (PIECE_VALUES[t] ?? 0);
-          const frontVal = front.type === 6 ? 20000 : (PIECE_VALUES[front.type] ?? 0);
-          if (t === 6 && frontVal >= 320 && !engine.isNoCheckMode()) {
+          const backVal = t === 6 && !isRQ ? 20000 : pieceVal8x8(t, isRQ, isBackrooms);
+          const frontVal = front.type === 6 && !isRQ ? 20000 : pieceVal8x8(front.type, isRQ, isBackrooms);
+          if (t === 6 && !isRQ && frontVal >= 290 && !engine.isNoCheckMode()) {
             const sc = frontVal + 500;
             if (!best || sc > best.score) {
               best = { score: sc, kind: 'pin', frontType: front.type, frontSq: front.sq, backType: t, backSq: sq };
             }
-          } else if (front.type === 6 && backVal >= 500) {
+          } else if (front.type === 6 && !isRQ && backVal >= 450) {
             const sc = backVal + 600;
             if (!best || sc > best.score) {
               best = { score: sc, kind: 'skewer', frontType: front.type, frontSq: front.sq, backType: t, backSq: sq };
             }
-          } else if (frontVal >= 500 && backVal >= 500 && frontVal >= backVal) {
+          } else if (frontVal >= 480 && backVal >= 480 && frontVal >= backVal) {
             const sc = backVal + 200;
             if (!best || sc > best.score) {
               best = { score: sc, kind: 'skewer', frontType: front.type, frontSq: front.sq, backType: t, backSq: sq };
             }
-          } else if (backVal >= 900 && frontVal >= 320 && frontVal < backVal) {
+          } else if (backVal >= 650 && frontVal >= 290 && frontVal < backVal) {
             const sc = frontVal + 150;
             if (!best || sc > best.score) {
               best = { score: sc, kind: 'pin', frontType: front.type, frontSq: front.sq, backType: t, backSq: sq };
@@ -3583,20 +3760,22 @@ function getForkTargets8x8(
   moverSide: number,
   moverPieceType: number,
 ): Array<{ pieceType: number; sq: number }> {
-  const moverVal = PIECE_VALUES[moverPieceType] ?? 100;
+  const isRQ = probe.hasMod('queen-is-royal');
+  const isBackrooms = probe.variant === 'backrooms';
+  const moverVal = pieceVal8x8(moverPieceType, isRQ, isBackrooms) || 100;
   const targets = getDirectAttackedEnemies8x8(probe, fromSq, moverSide).filter((t) => {
-    const tVal = PIECE_VALUES[t.pieceType] ?? 0;
+    const tVal = pieceVal8x8(t.pieceType, isRQ, isBackrooms);
     return (
       t.pieceType === 6 ||
-      tVal >= 500 ||
+      tVal >= 480 ||
       tVal > moverVal ||
-      (tVal >= 320 && !probe.isSquareAttacked(t.sq, -moverSide))
+      (tVal >= 290 && !probe.isSquareAttacked(t.sq, -moverSide))
     );
   });
   targets.sort(
     (a, b) =>
-      (b.pieceType === 6 ? 20000 : (PIECE_VALUES[b.pieceType] ?? 0)) -
-      (a.pieceType === 6 ? 20000 : (PIECE_VALUES[a.pieceType] ?? 0)),
+      (b.pieceType === 6 && !isRQ ? 20000 : pieceVal8x8(b.pieceType, isRQ, isBackrooms)) -
+      (a.pieceType === 6 && !isRQ ? 20000 : pieceVal8x8(a.pieceType, isRQ, isBackrooms)),
   );
   return targets;
 }
@@ -3894,7 +4073,12 @@ export function analyzeAndClassifyMove(
   modifiers: GameModifierId[] = [],
   subMovesLeft?: number,
   bigEngine?: BigBoardEngine,
+  fwEngine?: FourWayEngine,
 ): MoveAnalysisResult {
+  if (variant === 'fourway') {
+    const fw = fwEngine ?? new FourWayEngine();
+    return analyzeFourWayMove(fw, fenBefore, uci, san, fenAfter, modifiers);
+  }
   if (variant === 'tinyhouse') {
     const th = thEngine ?? new TinyhouseEngine();
     return analyzeTinyhouseMove(th, fenBefore, uci, san, fenAfter, historyFens, modifiers, subMovesLeft);

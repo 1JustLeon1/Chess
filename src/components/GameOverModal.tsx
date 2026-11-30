@@ -2,11 +2,13 @@ import { useMemo, useState } from 'react';
 import { RotateCcw, Users, X } from 'lucide-react';
 import type { Color } from 'chess.js';
 import { CLASSIFICATION_META } from '../data/bots';
-import { getEvalBarColors } from '../data/colors';
+import { FOURWAY_SEATS, FOURWAY_SEAT_MAP, getEvalBarColors, getFourWayPiecePalette } from '../data/colors';
 import type {
   BotProfile,
   ChessColorId,
+  ChessVariant,
   EvalScore,
+  FourWayColor,
   GameOverState,
   MatchMode,
   MoveClassification,
@@ -19,10 +21,13 @@ interface GameOverModalProps {
   gameOver: GameOverState | null;
   dismissed: boolean;
   matchMode: MatchMode;
+  variant?: ChessVariant;
   bot: BotProfile;
   whiteBot: BotProfile;
   blackBot: BotProfile;
+  fourWayBots?: Record<FourWayColor, BotProfile>;
   playerColor: Color;
+  fourWayPlayerColor?: FourWayColor;
   moves: MoveRecord[];
   showMoveRatings: boolean;
   whitePieceColor?: ChessColorId;
@@ -176,10 +181,13 @@ export function GameOverModal({
   gameOver,
   dismissed,
   matchMode,
+  variant = 'standard',
   bot,
   whiteBot,
   blackBot,
+  fourWayBots,
   playerColor,
+  fourWayPlayerColor = 'w',
   moves,
   whitePieceColor = 'white',
   blackPieceColor = 'black',
@@ -340,6 +348,139 @@ export function GameOverModal({
 
         {/* Scrollable Review Body */}
         <div className="overflow-y-auto px-5 pb-4 space-y-4">
+          {variant === 'fourway' || gameOver.fourWayStandings ? (
+            (() => {
+              const standings =
+                gameOver.fourWayStandings && gameOver.fourWayStandings.length > 0
+                  ? gameOver.fourWayStandings
+                  : FOURWAY_SEATS.map((s, i) => ({
+                      color: s.id,
+                      score: 0,
+                      alive: gameOver.fourWayWinner === s.id || gameOver.fourWayWinner === 'draw',
+                      rank: i + 1,
+                    }));
+
+              const seatHighlights = (seat: FourWayColor) => {
+                let played = 0;
+                let brilliant = 0;
+                let bestOrGreat = 0;
+                let blunders = 0;
+                for (const m of moves) {
+                  if (m.fourWayColor !== seat) continue;
+                  played++;
+                  if (m.classification === 'brilliant') brilliant++;
+                  else if (m.classification === 'great' || m.classification === 'best') bestOrGreat++;
+                  else if (m.classification === 'blunder') blunders++;
+                }
+                return { played, brilliant, bestOrGreat, blunders };
+              };
+
+              return (
+                <div className="space-y-3">
+                  <div className="text-xs font-medium text-[#9C968C] flex items-center justify-between">
+                    <span>4-Way Standings</span>
+                    <span className="font-mono-tabular">
+                      {gameOver.fourWayWinner && gameOver.fourWayWinner !== 'draw'
+                        ? `${FOURWAY_SEAT_MAP[gameOver.fourWayWinner].label} Wins`
+                        : 'Draw'}
+                    </span>
+                  </div>
+
+                  <div className="space-y-2">
+                    {standings.map((entry, idx) => {
+                      const seatMeta = FOURWAY_SEAT_MAP[entry.color];
+                      const pal = getFourWayPiecePalette(entry.color, colorBrightness);
+                      const isHuman = !isBotVsBot && entry.color === fourWayPlayerColor;
+                      const seatBot = fourWayBots?.[entry.color] ?? bot;
+                      const isWinner =
+                        gameOver.fourWayWinner &&
+                        gameOver.fourWayWinner !== 'draw' &&
+                        gameOver.fourWayWinner === entry.color;
+                      const isEliminated = !entry.alive;
+                      const stats = seatHighlights(entry.color);
+
+                      return (
+                        <div
+                          key={entry.color}
+                          className={`flex items-center gap-3 p-2.5 rounded-xl border ${
+                            isWinner
+                              ? 'bg-[#262B1F] border-[#81B64C]/70'
+                              : isEliminated
+                                ? 'bg-[#191714] border-[#E8E4DC]/8 opacity-75'
+                                : 'bg-[#23201C] border-[#E8E4DC]/12'
+                          }`}
+                        >
+                          <span
+                            className={`font-mono-tabular text-xs font-bold w-5 text-center shrink-0 ${
+                              idx === 0 ? 'text-[#C69C53]' : 'text-[#8A847A]'
+                            }`}
+                          >
+                            #{entry.rank ?? idx + 1}
+                          </span>
+
+                          {isHuman ? (
+                            <div
+                              className="w-9 h-9 rounded-lg border border-black/35 flex items-center justify-center shrink-0 font-mono-tabular text-[11px] font-bold"
+                              style={{
+                                backgroundColor: pal.pieceFill,
+                                color: entry.color === 'w' || entry.color === 'l' ? '#181613' : '#FAF8F2',
+                              }}
+                            >
+                              YOU
+                            </div>
+                          ) : (
+                            <BotAvatar bot={seatBot} size="sm" />
+                          )}
+
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className="w-2.5 h-2.5 rounded-full border border-black/40 shrink-0"
+                                style={{ backgroundColor: pal.pieceFill }}
+                              />
+                              <span className="text-sm font-semibold text-[#F4F0E8] truncate">
+                                {isHuman ? 'You' : seatBot.name}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-[#9C968C] flex items-center gap-1.5 mt-0.5">
+                              <span>{seatMeta.label}</span>
+                              <span aria-hidden="true">·</span>
+                              <span className={isWinner ? 'text-[#81B64C] font-medium' : isEliminated ? 'text-[#D98A7C]' : ''}>
+                                {isWinner ? 'Winner' : isEliminated ? 'Eliminated' : 'Standing'}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono-tabular">{stats.played} mv</span>
+                            </div>
+                          </div>
+
+                          <div className="text-right shrink-0">
+                            <div className="font-mono-tabular text-sm font-bold text-[#F4F0E8]">
+                              {entry.score} <span className="text-[11px] font-normal text-[#9C968C]">pts</span>
+                            </div>
+                            {(stats.brilliant > 0 || stats.blunders > 0) && (
+                              <div className="font-mono-tabular text-[10px] mt-0.5 flex items-center justify-end gap-1.5">
+                                {stats.brilliant > 0 && (
+                                  <span style={{ color: CLASSIFICATION_META.brilliant.color }}>
+                                    {stats.brilliant}!!
+                                  </span>
+                                )}
+                                {stats.blunders > 0 && (
+                                  <span style={{ color: CLASSIFICATION_META.blunder.color }}>
+                                    {stats.blunders}??
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()
+          ) : (
+          <>
           {/* Evaluation Graph Throughout the Game */}
           <div>
             <div className="rounded-xl overflow-hidden border border-[#E8E4DC]/14 bg-[#26231F] select-none">
@@ -567,6 +708,8 @@ export function GameOverModal({
               );
             })}
           </div>
+          </>
+          )}
         </div>
 
         {/* Footer Actions */}

@@ -1,6 +1,6 @@
 import type { Color } from 'chess.js';
-import { getEvalBarColors } from '../data/colors';
-import type { ChessColorId, EvalScore } from '../types/chess';
+import { getEvalBarColors, getFourWayPiecePalette } from '../data/colors';
+import type { ChessColorId, EvalScore, FourWayColor } from '../types/chess';
 
 interface EvalBarProps {
   evalScore: EvalScore;
@@ -15,7 +15,7 @@ interface EvalBarProps {
 
 /**
  * Smooth vertical evaluation bar showing White vs Black advantage,
- * color-matched to the active White & Black colors and brightness.
+ * or 4-player strength distribution in 4-Way Chess (White / Light Grey / Dark Grey / Black).
  */
 export function EvalBar({
   evalScore,
@@ -27,6 +27,44 @@ export function EvalBar({
   blackSquareColor = 'black',
   colorBrightness = 100,
 }: EvalBarProps) {
+  if (evalScore.fourWayShares) {
+    const order: FourWayColor[] = ['b', 'd', 'l', 'w'];
+    const shares = evalScore.fourWayShares;
+    return (
+      <div
+        className="relative w-7 sm:w-8 h-full rounded-md overflow-hidden select-none shrink-0 border border-[#E8E4DC]/16 flex flex-col bg-[#1B1916]"
+        role="meter"
+        aria-label="4-Way Chess player strength bar"
+      >
+        {order.map((seat) => {
+          const pct = Math.max(0, shares[seat] ?? 0);
+          const pal = getFourWayPiecePalette(seat, colorBrightness);
+          const textCol = seat === 'w' || seat === 'l' ? '#181613' : '#FAF8F2';
+          return (
+            <div
+              key={seat}
+              className="w-full relative flex items-center justify-center overflow-hidden transition-[height] duration-500 ease-out"
+              style={{
+                height: `${pct}%`,
+                backgroundColor: pal.pieceFill,
+              }}
+              title={`${pal.label}: ${pct}%`}
+            >
+              {pct >= 12 && (
+                <span
+                  className="font-mono-tabular text-[9px] font-bold leading-none pointer-events-none"
+                  style={{ color: textCol }}
+                >
+                  {pct}
+                </span>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
+
   const palette = getEvalBarColors({
     whitePieceColor,
     blackPieceColor,

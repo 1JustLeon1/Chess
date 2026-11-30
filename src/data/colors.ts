@@ -456,3 +456,82 @@ export function getEvalBarColors(options: {
   };
 }
 
+export interface FourWaySeatMeta {
+  id: 'w' | 'l' | 'b' | 'd';
+  label: string;
+  shortLabel: string;
+  positionLabel: string;
+  swatch: string;
+  accent: string;
+}
+
+export const FOURWAY_SEATS: FourWaySeatMeta[] = [
+  { id: 'w', label: 'White', shortLabel: 'W', positionLabel: 'Bottom', swatch: '#FAF8F2', accent: '#F2EFE8' },
+  { id: 'l', label: 'Light Grey', shortLabel: 'LG', positionLabel: 'Left', swatch: '#B8BDC6', accent: '#C4C9D2' },
+  { id: 'b', label: 'Black', shortLabel: 'B', positionLabel: 'Top', swatch: '#1E1B18', accent: '#757068' },
+  { id: 'd', label: 'Dark Grey', shortLabel: 'DG', positionLabel: 'Right', swatch: '#585D66', accent: '#808794' },
+];
+
+export const FOURWAY_SEAT_MAP: Record<'w' | 'l' | 'b' | 'd', FourWaySeatMeta> = {
+  w: FOURWAY_SEATS[0],
+  l: FOURWAY_SEATS[1],
+  b: FOURWAY_SEATS[2],
+  d: FOURWAY_SEATS[3],
+};
+
+/**
+ * Calibrated 4-tier grayscale piece palettes for 4-Way Chess:
+ * - White ('w'): bright ivory (~97% L)
+ * - Light Grey ('l'): crisp bright silver (~74% L) — brightness-shifted down from white
+ * - Dark Grey ('d'): deep graphite (~37% L) — brightness-shifted up from black, with light detail strokes
+ * - Black ('b'): deep obsidian (~10% L)
+ * All 4 dynamically scale with the user's brightness setting while keeping clear contrast between adjacent tiers.
+ */
+export function getFourWayPiecePalette(
+  seat: 'w' | 'l' | 'b' | 'd',
+  brightnessPercent = 100,
+): ChessColorOption {
+  if (seat === 'w') {
+    return getAdjustedChessColor('white', 'white', brightnessPercent);
+  }
+  if (seat === 'b') {
+    return getAdjustedChessColor('black', 'black', brightnessPercent);
+  }
+
+  if (seat === 'l') {
+    const baseFill = adjustHexBrightness('#B8BDC6', brightnessPercent);
+    const baseShade = adjustHexBrightness('#989EA9', brightnessPercent);
+    const lum = getRelativeLuminance(baseFill);
+    return {
+      id: 'white',
+      label: 'Light Grey',
+      swatch: baseFill,
+      squareFill: baseFill,
+      squareCoord: '#1B1D22',
+      pieceFill: baseFill,
+      pieceStroke: '#1A1C20',
+      pieceDetail: lum > 0.32 ? '#202328' : '#EEF1F6',
+      pieceShade: baseShade,
+      needsLightHalo: false,
+    };
+  }
+
+  // Dark Grey ('d'): distinct graphite shade with crisp light interior lines so it never blends with Black or Light Grey
+  const baseFill = adjustHexBrightness('#585D66', brightnessPercent);
+  const baseShade = adjustHexBrightness('#43474F', brightnessPercent);
+  const lum = getRelativeLuminance(baseFill);
+  return {
+    id: 'black',
+    label: 'Dark Grey',
+    swatch: baseFill,
+    squareFill: baseFill,
+    squareCoord: '#F2F4F8',
+    pieceFill: baseFill,
+    pieceStroke: '#121418',
+    pieceDetail: lum > 0.42 ? '#1A1D22' : '#E2E6EE',
+    pieceShade: baseShade,
+    needsLightHalo: true,
+  };
+}
+
+

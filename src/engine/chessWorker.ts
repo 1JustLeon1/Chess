@@ -10,6 +10,7 @@ import { isBigBoardVariant } from '../data/variants';
 import { FastChessEngine, type Standard8x8Variant } from './fastEngine';
 import { TinyhouseEngine } from './tinyhouseEngine';
 import { BigBoardEngine } from './bigBoardEngine';
+import { FourWayEngine } from './fourWayEngine';
 import { analyzeAndClassifyMove, chooseBotMove, type MoveAnalysisResult } from './botBrain';
 
 export type WorkerRequest =
@@ -75,6 +76,7 @@ export type WorkerResponse =
 const engine = new FastChessEngine();
 const thEngine = new TinyhouseEngine();
 const bigEngine = new BigBoardEngine();
+const fwEngine = new FourWayEngine();
 
 self.onmessage = (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
@@ -100,6 +102,7 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
         msg.subMovesLeft,
         bigEngine,
         msg.customBotConfig,
+        fwEngine,
       );
       const res: WorkerResponse = { type: 'botMoveResult', id: msg.id, result };
       self.postMessage(res);
@@ -119,6 +122,7 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
         msg.modifiers ?? [],
         msg.subMovesLeft,
         bigEngine,
+        fwEngine,
       );
       const res: WorkerResponse = { type: 'classifyMoveResult', id: msg.id, result };
       self.postMessage(res);
@@ -126,7 +130,12 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
     }
     case 'evalPosition': {
       const mods = msg.modifiers ?? [];
-      if (msg.variant === 'tinyhouse') {
+      if (msg.variant === 'fourway') {
+        fwEngine.loadFen(msg.fen, mods, msg.historyFens);
+        const evalScore = fwEngine.computeEvalScore();
+        const res: WorkerResponse = { type: 'evalPositionResult', id: msg.id, evalScore };
+        self.postMessage(res);
+      } else if (msg.variant === 'tinyhouse') {
         thEngine.loadFen(msg.fen, msg.historyFens, mods, msg.subMovesLeft);
         const top = thEngine.searchBestMove(4, 150);
         const evalScore: EvalScore = top

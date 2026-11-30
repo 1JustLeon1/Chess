@@ -39,7 +39,7 @@ export const GAME_MODIFIERS: ModifierProfile[] = [
       'There are no check or checkmate rules — even Kings can be captured. The game only ends once every piece of one color is completely gone.',
     accent: '#D95D5D',
     incompatibleModifiers: ['capture-king', 'queen-is-royal'],
-    incompatibleVariants: [],
+    incompatibleVariants: ['fourway'],
   },
   {
     id: 'queen-is-royal',
@@ -51,7 +51,7 @@ export const GAME_MODIFIERS: ModifierProfile[] = [
       'Your Queen is the sole royal piece while keeping full Queen captures and movement. Checks on the King don’t matter and the King can be captured like a piece slightly stronger than a pawn, while both your Queen and King can castle.',
     accent: '#C97BDB',
     incompatibleModifiers: ['capture-king', 'extinction'],
-    incompatibleVariants: ['tinyhouse', 'echo'],
+    incompatibleVariants: ['tinyhouse', 'echo', 'fourway'],
   },
 
   // Turn & Control
@@ -65,7 +65,7 @@ export const GAME_MODIFIERS: ModifierProfile[] = [
       'Each player makes two consecutive moves on their turn (delivering check on move 1 ends the turn early unless King Capture or Extinction is active).',
     accent: '#E6A23C',
     incompatibleModifiers: ['coin-flip-turn'],
-    incompatibleVariants: [],
+    incompatibleVariants: ['fourway'],
   },
   {
     id: 'coin-flip-turn',
@@ -77,7 +77,7 @@ export const GAME_MODIFIERS: ModifierProfile[] = [
       'After every single move, a coin flip decides whether White or Black moves next — making streaks of multiple turns in a row possible.',
     accent: '#54A7DE',
     incompatibleModifiers: ['double-move'],
-    incompatibleVariants: [],
+    incompatibleVariants: ['fourway'],
   },
   {
     id: 'control-opponent',
@@ -89,7 +89,7 @@ export const GAME_MODIFIERS: ModifierProfile[] = [
       'During your turn, you may legally move either one of your own pieces or one of your opponent’s pieces instead.',
     accent: '#A970E8',
     incompatibleModifiers: [],
-    incompatibleVariants: [],
+    incompatibleVariants: ['fourway'],
   },
 
   // Piece Movement & Promotion
@@ -139,7 +139,7 @@ export const GAME_MODIFIERS: ModifierProfile[] = [
       'Whenever your King sits horizontally right next to one of your Rooks, you can castle by clicking the King and then that Rook to swap their squares.',
     accent: '#C69C53',
     incompatibleModifiers: [],
-    incompatibleVariants: ['tinyhouse'],
+    incompatibleVariants: ['tinyhouse', 'fourway'],
   },
   {
     id: 'max-range-3',
@@ -163,7 +163,7 @@ export const GAME_MODIFIERS: ModifierProfile[] = [
       'When a Bishop reaches the opponent’s back rank (rank 8 for White, rank 1 for Black), it can promote into a Queen or a Rook.',
     accent: '#63C288',
     incompatibleModifiers: [],
-    incompatibleVariants: ['tinyhouse'],
+    incompatibleVariants: ['tinyhouse', 'fourway'],
   },
 ];
 

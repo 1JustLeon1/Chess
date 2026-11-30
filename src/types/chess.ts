@@ -1,6 +1,22 @@
 import type { Color, PieceSymbol } from 'chess.js';
 
-export type ChessVariant = 'standard' | 'random' | 'fischer' | 'tinyhouse' | 'echo' | 'chess128' | 'chess256';
+export type ChessVariant =
+  | 'standard'
+  | 'random'
+  | 'fischer'
+  | 'tinyhouse'
+  | 'echo'
+  | 'backrooms'
+  | 'fourway'
+  | 'chess128'
+  | 'chess256';
+
+/** Four-Way Chess player colors in clockwise turn order: White (Bottom) -> Light Grey (Left) -> Black (Top) -> Dark Grey (Right) */
+export type FourWayColor = 'w' | 'l' | 'b' | 'd';
+
+export type FourWaySideChoice = FourWayColor | 'random';
+
+export type FourWaySeatBots = Record<FourWayColor, BotId>;
 
 export type GameModifierId =
   | 'capture-king'
@@ -133,6 +149,8 @@ export interface EvalScore {
   cp: number;
   /** Forced mate in N full moves from White's perspective (+ White mates, - Black mates) */
   mate: number | null;
+  /** Optional 4-player strength shares (0..100 summing to 100) for Four-Way Chess */
+  fourWayShares?: Record<FourWayColor, number>;
 }
 
 export type BotMoveResponse =
@@ -160,6 +178,10 @@ export interface MoveRecord {
   from: BoardSquare;
   to: BoardSquare;
   color: Color;
+  /** True mover color in Four-Way Chess ('w' | 'l' | 'b' | 'd') */
+  fourWayColor?: FourWayColor;
+  /** Any players eliminated on this ply (Four-Way Chess) */
+  eliminatedPlayers?: FourWayColor[];
   piece: AnyPieceSymbol;
   captured?: AnyPieceSymbol;
   promotion?: AnyPieceSymbol;
@@ -241,8 +263,17 @@ export type GameResultReason =
   | 'fifty-move'
   | 'resignation';
 
+export interface FourWayStanding {
+  color: FourWayColor;
+  rank: number;
+  score: number;
+  alive: boolean;
+}
+
 export interface GameOverState {
   winner: Color | 'draw';
+  fourWayWinner?: FourWayColor | 'draw';
+  fourWayStandings?: FourWayStanding[];
   reason: GameResultReason;
   headline: string;
   detail: string;
