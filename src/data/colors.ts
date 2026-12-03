@@ -262,15 +262,15 @@ export const CHESS_COLORS: ChessColorOption[] = [
     needsLightHalo: false,
   },
   {
-    id: 'rose',
-    label: 'Rose',
-    swatch: '#C96D7E',
-    squareFill: '#C77786',
-    squareCoord: '#36131A',
-    pieceFill: '#CC6E80',
-    pieceStroke: '#3D151D',
-    pieceDetail: '#FCE1E6',
-    pieceShade: '#B3586A',
+    id: 'coral',
+    label: 'Coral',
+    swatch: '#F88379',
+    squareFill: '#F88379',
+    squareCoord: '#4A1814',
+    pieceFill: '#F88379',
+    pieceStroke: '#4D1813',
+    pieceDetail: '#5C1E18',
+    pieceShade: '#E0685E',
     needsLightHalo: false,
   },
 ];
@@ -284,6 +284,7 @@ export const CHESS_COLOR_MAP: Record<ChessColorId, ChessColorOption> = CHESS_COL
 );
 
 export function getChessColor(id: ChessColorId | undefined, fallback: ChessColorId): ChessColorOption {
+  if ((id as string) === 'rose') return CHESS_COLOR_MAP.coral;
   if (id && CHESS_COLOR_MAP[id]) return CHESS_COLOR_MAP[id];
   return CHESS_COLOR_MAP[fallback];
 }
@@ -359,19 +360,27 @@ function hslToRgb(h: number, s: number, l: number): [number, number, number] {
 
 /**
  * Smoothly shifts color brightness in HSL space around 100% (range 50–150).
- * Keeps hue vivid while lifting dark tones when >100% and deepening light tones when <100%.
+ * Preserves vivid hues while capping saturation by original RGB chroma so near-neutral
+ * colors like ivory white never turn yellow-ish when darkened (or muddy when lightened).
  */
 export function adjustHexBrightness(hex: string, brightnessPercent = 100): string {
   if (Math.abs(brightnessPercent - 100) < 0.5) return hex;
   const clamped = Math.max(40, Math.min(160, brightnessPercent));
   const delta = (clamped - 100) / 100; // -0.6 .. +0.6
   const [r, g, b] = hexToRgb(hex);
+  const origChroma = (Math.max(r, g, b) - Math.min(r, g, b)) / 255;
   const [h, s, l] = rgbToHsl(r, g, b);
-  const nextL =
-    delta >= 0
-      ? l + (1 - l) * (delta * 0.72)
-      : l * (1 + delta * 0.78);
-  const [nr, ng, nb] = hslToRgb(h, s, Math.max(0.03, Math.min(0.98, nextL)));
+  const nextL = Math.max(
+    0.03,
+    Math.min(
+      0.98,
+      delta >= 0 ? l + (1 - l) * (delta * 0.72) : l * (1 + delta * 0.78),
+    ),
+  );
+  // Prevent HSL saturation explosion on near-white/near-black colors when lightness moves toward 0.5
+  const maxChromaAtNextL = Math.max(0.001, 1 - Math.abs(2 * nextL - 1));
+  const nextS = Math.min(s, origChroma / maxChromaAtNextL);
+  const [nr, ng, nb] = hslToRgb(h, nextS, nextL);
   return rgbToHex(nr, ng, nb);
 }
 

@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { RotateCcw, Users, X } from 'lucide-react';
+import { Pencil, RotateCcw, Users, X } from 'lucide-react';
 import type { Color } from 'chess.js';
 import { CLASSIFICATION_META } from '../data/bots';
 import { FOURWAY_SEATS, FOURWAY_SEAT_MAP, getEvalBarColors, getFourWayPiecePalette } from '../data/colors';
@@ -38,6 +38,7 @@ interface GameOverModalProps {
   onDismiss: () => void;
   onJumpToPly?: (ply: number) => void;
   onRematch: () => void;
+  onEditCustomBoard?: () => void;
   onChooseOpponent: () => void;
 }
 
@@ -197,6 +198,7 @@ export function GameOverModal({
   onDismiss,
   onJumpToPly,
   onRematch,
+  onEditCustomBoard,
   onChooseOpponent,
 }: GameOverModalProps) {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
@@ -214,8 +216,9 @@ export function GameOverModal({
   );
 
   const graphPoints = useMemo<GraphPoint[]>(() => {
+    const startEval = moves[0]?.evalBefore ?? { cp: 0, mate: null };
     const pts: GraphPoint[] = [
-      { ply: 0, whitePct: 50, evalScore: { cp: 0, mate: null } },
+      { ply: 0, whitePct: evalToWhiteGraphPct(startEval), evalScore: startEval },
     ];
     for (let i = 0; i < moves.length; i++) {
       const m = moves[i];
@@ -713,23 +716,35 @@ export function GameOverModal({
         </div>
 
         {/* Footer Actions */}
-        <div className="px-5 py-3.5 border-t border-[#E8E4DC]/10 bg-[#1B1916] flex items-center gap-2.5 shrink-0">
-          <button
-            type="button"
-            onClick={onRematch}
-            className="flex-1 py-2.5 px-4 rounded-lg bg-[#81B64C] hover:bg-[#90C55B] text-[#141A0E] font-semibold text-sm flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
-          >
-            <RotateCcw className="w-4 h-4" />
-            {isBotVsBot ? 'Run Rematch' : 'Play Again'}
-          </button>
-          <button
-            type="button"
-            onClick={onChooseOpponent}
-            className="flex-1 py-2.5 px-4 rounded-lg bg-[#2C2925] hover:bg-[#38342F] text-[#EFECE4] font-medium text-sm flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
-          >
-            <Users className="w-4 h-4" />
-            {isBotVsBot ? 'Change Bots' : 'Change Bot'}
-          </button>
+        <div className="px-5 py-3.5 border-t border-[#E8E4DC]/10 bg-[#1B1916] space-y-2 shrink-0">
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={onRematch}
+              className="flex-1 py-2.5 px-4 rounded-lg bg-[#81B64C] hover:bg-[#90C55B] text-[#141A0E] font-semibold text-sm flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+            >
+              <RotateCcw className="w-4 h-4" />
+              {isBotVsBot ? 'Run Rematch' : 'Play Again'}
+            </button>
+            <button
+              type="button"
+              onClick={onChooseOpponent}
+              className="flex-1 py-2.5 px-4 rounded-lg bg-[#2C2925] hover:bg-[#38342F] text-[#EFECE4] font-medium text-sm flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+            >
+              <Users className="w-4 h-4" />
+              {isBotVsBot ? 'Change Bots' : 'Change Bot'}
+            </button>
+          </div>
+          {variant === 'custom' && onEditCustomBoard && (
+            <button
+              type="button"
+              onClick={onEditCustomBoard}
+              className="w-full py-2 px-4 rounded-lg bg-[#25221E] hover:bg-[#302C26] border border-[#C69C53]/35 text-[#E8D5AE] font-medium text-xs flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+            >
+              <Pencil className="w-3.5 h-3.5 text-[#C69C53]" />
+              <span>Edit Custom Board</span>
+            </button>
+          )}
         </div>
       </div>
     </div>

@@ -1,8 +1,8 @@
 import type { Color, PieceSymbol, Square } from 'chess.js';
-import type { BotMoveResponse, ChessVariant, GameModifierId } from '../types/chess';
-import { FastChessEngine, type Standard8x8Variant } from './fastEngine';
-import { generateTinyhouseCheatMove } from './tinyhouseEngine';
-import { simplifyFen } from './openings';
+import type { BotMoveResponse, ChessVariant, GameModifierId } from '../types/chess.ts';
+import { FastChessEngine, type Standard8x8Variant } from './fastEngine.ts';
+import { generateTinyhouseCheatMove } from './tinyhouseEngine.ts';
+import { simplifyFen } from './openings.ts';
 
 const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'] as const;
 

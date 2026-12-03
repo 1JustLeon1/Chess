@@ -2,12 +2,19 @@ import type {
   BotId,
   BotMoveResponse,
   ChessVariant,
-  CustomBotConfig,
   EvalScore,
   GameModifierId,
 } from '../types/chess';
 import type { MoveAnalysisResult } from './botBrain';
 import type { WorkerRequest, WorkerResponse } from './chessWorker';
+import { FastChessEngine } from './fastEngine';
+import {
+  chooseBotMoveWithStockfish19,
+  classifyMoveWithStockfish19,
+  evalPositionWithStockfish19,
+} from './stockfish19Brain';
+import { stockfish19Client } from './stockfish19Client';
+import { canUseStockfish19 } from './stockfish19Types';
 
 type PendingResolver = (response: WorkerResponse) => void;
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -15,6 +22,7 @@ type WorkerPayload = DistributiveOmit<WorkerRequest, 'id'>;
 
 class ChessEngineClient {
   private worker: Worker | null = null;
+  private inspectEngine = new FastChessEngine();
   private nextId = 1;
   private pending = new Map<number, PendingResolver>();
 
@@ -31,6 +39,9 @@ class ChessEngineClient {
           resolver(res);
         }
       };
+      this.worker.onerror = (ev: ErrorEvent) => {
+        if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+      };
     }
     return this.worker;
   }
@@ -45,7 +56,10 @@ class ChessEngineClient {
   }
 
   public async reset(): Promise<void> {
-    await this.send({ type: 'reset' });
+    await Promise.allSettled([
+      stockfish19Client.reset(),
+      this.send({ type: 'reset' }),
+    ]);
   }
 
   public async getBotMove(
@@ -55,8 +69,24 @@ class ChessEngineClient {
     variant: ChessVariant = 'standard',
     modifiers: GameModifierId[] = [],
     subMovesLeft?: number,
-    customBotConfig?: CustomBotConfig,
   ): Promise<BotMoveResponse | null> {
+    if (canUseStockfish19(variant, modifiers, fen)) {
+      try {
+        const sfRes = await chooseBotMoveWithStockfish19(
+          stockfish19Client,
+          this.inspectEngine,
+          fen,
+          botId,
+          historyFens,
+          variant,
+          modifiers,
+        );
+        if (sfRes) return sfRes;
+      } catch {
+        // Fall through to variant worker fallback
+      }
+    }
+
     const res = await this.send<Extract<WorkerResponse, { type: 'botMoveResult' }>>({
       type: 'botMove',
       fen,
@@ -65,7 +95,6 @@ class ChessEngineClient {
       modifiers,
       subMovesLeft,
       historyFens,
-      customBotConfig,
     });
     return res.result;
   }
@@ -81,6 +110,29 @@ class ChessEngineClient {
     modifiers: GameModifierId[] = [],
     subMovesLeft?: number,
   ): Promise<MoveAnalysisResult> {
+    if (
+      canUseStockfish19(variant, modifiers, fenBefore) &&
+      canUseStockfish19(variant, modifiers, fenAfter)
+    ) {
+      try {
+        const sfAnalysis = await classifyMoveWithStockfish19(
+          stockfish19Client,
+          this.inspectEngine,
+          fenBefore,
+          uci,
+          san,
+          fenAfter,
+          ply,
+          historyFens,
+          variant,
+          modifiers,
+        );
+        if (sfAnalysis) return sfAnalysis;
+      } catch {
+        // Fall through to variant worker fallback
+      }
+    }
+
     const res = await this.send<Extract<WorkerResponse, { type: 'classifyMoveResult' }>>({
       type: 'classifyMove',
       fenBefore,
@@ -103,6 +155,15 @@ class ChessEngineClient {
     modifiers: GameModifierId[] = [],
     subMovesLeft?: number,
   ): Promise<EvalScore> {
+    if (canUseStockfish19(variant, modifiers, fen)) {
+      try {
+        const sfEval = await evalPositionWithStockfish19(stockfish19Client, fen, variant);
+        if (sfEval) return sfEval;
+      } catch {
+        // Fall through to variant worker fallback
+      }
+    }
+
     const res = await this.send<Extract<WorkerResponse, { type: 'evalPositionResult' }>>({
       type: 'evalPosition',
       fen,

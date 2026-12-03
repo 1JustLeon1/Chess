@@ -187,6 +187,174 @@
   animation: brilliant-board-impact 150ms ease-out 525ms;
 }
 
+/* Crisp, tactile piece glide + weighted landing pop (Chessiverse / Lichess inspired) */
+@keyframes piece-glide {
+  0% {
+    transform: translate(var(--m-dx, 0%), var(--m-dy, 0%)) scale(1.03);
+    filter: drop-shadow(0 5px 8px rgba(0, 0, 0, 0.36));
+  }
+  52% {
+    transform: translate(calc(var(--m-dx, 0%) * 0.14), calc(var(--m-dy, 0%) * 0.14 - 4%)) scale(1.075);
+    filter: drop-shadow(0 9px 12px rgba(0, 0, 0, 0.44));
+  }
+  84% {
+    transform: translate(0%, 1%) scale(0.965);
+    filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.24));
+  }
+  100% {
+    transform: translate(0%, 0%) scale(1);
+    filter: drop-shadow(0 0 0 rgba(0, 0, 0, 0));
+  }
+}
+
+@keyframes piece-capture-glide {
+  0% {
+    transform: translate(var(--m-dx, 0%), var(--m-dy, 0%)) scale(1.05);
+    filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.42));
+  }
+  48% {
+    transform: translate(calc(var(--m-dx, 0%) * 0.16), calc(var(--m-dy, 0%) * 0.16 - 7%)) scale(1.13);
+    filter: drop-shadow(0 12px 16px rgba(0, 0, 0, 0.52));
+  }
+  80% {
+    transform: translate(0%, 2%) scale(0.935);
+    filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.32));
+  }
+  92% {
+    transform: translate(0%, -1%) scale(1.03);
+    filter: drop-shadow(0 3px 5px rgba(0, 0, 0, 0.2));
+  }
+  100% {
+    transform: translate(0%, 0%) scale(1);
+    filter: drop-shadow(0 0 0 rgba(0, 0, 0, 0));
+  }
+}
+
+@keyframes piece-drag-snap {
+  0% {
+    transform: scale(1.12);
+    filter: drop-shadow(0 8px 10px rgba(0, 0, 0, 0.4));
+  }
+  58% {
+    transform: scale(0.95);
+    filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.2));
+  }
+  100% {
+    transform: scale(1);
+    filter: drop-shadow(0 0 0 rgba(0, 0, 0, 0));
+  }
+}
+
+@keyframes piece-drop-pop {
+  0% {
+    opacity: 0.4;
+    transform: translateY(-16%) scale(1.22);
+    filter: drop-shadow(0 10px 14px rgba(0, 0, 0, 0.45));
+  }
+  72% {
+    opacity: 1;
+    transform: translateY(2%) scale(0.95);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0%) scale(1);
+    filter: drop-shadow(0 0 0 rgba(0, 0, 0, 0));
+  }
+}
+
+@keyframes captured-piece-pop {
+  0% {
+    opacity: 0.92;
+    transform: scale(1);
+  }
+  40% {
+    opacity: 0.85;
+    transform: scale(1.08);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.42);
+  }
+}
+
+@keyframes capture-ring-burst {
+  0% {
+    opacity: 0.88;
+    transform: scale(0.45);
+  }
+  60% {
+    opacity: 0.55;
+    transform: scale(1.06);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.24);
+  }
+}
+
+@keyframes move-badge-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.3);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.18);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes square-land-flash {
+  0% {
+    opacity: 0.72;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.piece-glide {
+  will-change: transform;
+  animation: piece-glide var(--m-dur, 165ms) cubic-bezier(0.2, 0.9, 0.25, 1) forwards;
+}
+
+.piece-capture-glide {
+  will-change: transform;
+  animation: piece-capture-glide var(--m-dur, 175ms) cubic-bezier(0.2, 0.9, 0.22, 1) forwards;
+}
+
+.piece-drag-snap {
+  will-change: transform;
+  animation: piece-drag-snap 130ms cubic-bezier(0.2, 0.9, 0.25, 1) forwards;
+}
+
+.piece-drop-pop {
+  will-change: transform, opacity;
+  animation: piece-drop-pop 185ms cubic-bezier(0.2, 0.9, 0.25, 1) forwards;
+}
+
+.captured-piece-pop {
+  will-change: transform, opacity;
+  animation: captured-piece-pop 155ms cubic-bezier(0.32, 0, 0.67, 0) forwards;
+}
+
+.capture-ring-burst {
+  will-change: transform, opacity;
+  animation: capture-ring-burst 260ms cubic-bezier(0.16, 1, 0.3, 1) 70ms forwards;
+}
+
+.move-badge-pop {
+  will-change: transform, opacity;
+  animation: move-badge-pop 240ms cubic-bezier(0.18, 1.35, 0.32, 1) forwards;
+}
+
+.square-land-flash {
+  animation: square-land-flash 260ms ease-out forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

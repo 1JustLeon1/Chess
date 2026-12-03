@@ -1,15 +1,16 @@
 import type { PieceSymbol } from 'chess.js';
 import type {
+  AnyPieceSymbol,
   BotId,
   BotMoveResponse,
-  CustomBotConfig,
+  BotPredictedPremove,
   EvalScore,
   FourWayColor,
   FourWayStanding,
   GameModifierId,
   MoveClassification,
-} from '../types/chess';
-import { FOURWAY_INITIAL_FEN } from '../data/variants';
+} from '../types/chess.ts';
+import { FOURWAY_INITIAL_FEN } from '../data/variants.ts';
 
 export const FW_FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n'] as const;
 export const FW_RANKS = ['14', '13', '12', '11', '10', '9', '8', '7', '6', '5', '4', '3', '2', '1'] as const;
@@ -291,7 +292,7 @@ export class FourWayEngine {
   public modifiers: GameModifierId[] = [];
   public historyFens: string[] = [];
 
-  private isCaptureKing(): boolean {
+  public isCaptureKing(): boolean {
     return this.modifiers.includes('capture-king');
   }
   private isPawnBackward(): boolean {
@@ -888,7 +889,7 @@ export class FourWayEngine {
     return false;
   }
 
-  private clearPlayerArmy(seat: number): void {
+  public clearPlayerArmy(seat: number): void {
     for (let sq = 0; sq < 196; sq++) {
       if (this.board[sq] !== FW_EMPTY && fwSeatOf(this.board[sq]) === seat) {
         this.board[sq] = FW_EMPTY;
@@ -980,15 +981,47 @@ export class FourWayEngine {
 
     this.halfmove = moveType === FW_PAWN || m.isCapture ? 0 : this.halfmove + 1;
 
-    // Advance turn clockwise and resolve checkmate/stalemate eliminations
-    let nextSeat = this.nextAliveSeat(seat);
+    const { checkedAny, matedAny, eliminatedByTurn } = this.finalizeTurnAfterMutation(seat);
+    for (const c of eliminatedByTurn) eliminatedNow.push(c);
+
+    if (matedAny) san += '#';
+    else if (checkedAny) san += '+';
+
+    return {
+      eliminatedNow,
+      capturedPiece: capType > 0 ? (TYPE_TO_SYM[capType] as PieceSymbol) : undefined,
+      capturedSeat: capSeat >= 0 ? SEAT_CHAR[capSeat] : undefined,
+      san,
+    };
+  }
+
+  /** Reconciles castling rights against current king/rook squares and advances clockwise turn order */
+  public sanitizeCastlingRights(): void {
+    for (let s = 0; s < 4; s++) {
+      for (const def of CASTLE_DEFS[s]) {
+        const kOk = this.board[def.kingFrom] === fwMakePiece(s, FW_KING);
+        const rOk = this.board[def.rookFrom] === fwMakePiece(s, FW_ROOK);
+        if (!kOk || !rOk) {
+          this.castling &= ~def.bit;
+        }
+      }
+    }
+  }
+
+  public finalizeTurnAfterMutation(moverSeat: number): {
+    checkedAny: boolean;
+    matedAny: boolean;
+    eliminatedByTurn: FourWayColor[];
+  } {
+    let nextSeat = this.nextAliveSeat(moverSeat);
     let checkedAny = false;
     let matedAny = false;
+    const eliminatedByTurn: FourWayColor[] = [];
 
     for (let guard = 0; guard < 4; guard++) {
       const alive = this.getAliveSeats();
       if (alive.length <= 1) {
-        this.turn = alive[0] ?? seat;
+        this.turn = alive[0] ?? moverSeat;
         break;
       }
 
@@ -1003,17 +1036,17 @@ export class FourWayEngine {
           if (nextInCheck) {
             // Checkmated! Award +20 pts to mover, clear army, eliminate seat
             matedAny = true;
-            this.scores[seat] += 20;
+            this.scores[moverSeat] += 20;
             this.eliminated[nextSeat] = true;
             this.clearPlayerArmy(nextSeat);
-            eliminatedNow.push(SEAT_CHAR[nextSeat]);
+            eliminatedByTurn.push(SEAT_CHAR[nextSeat]);
             nextSeat = this.nextAliveSeat(nextSeat);
             continue;
           } else if (alive.length >= 3) {
             // Stalemated while 3-4 players are active: player is eliminated, others continue
             this.eliminated[nextSeat] = true;
             this.clearPlayerArmy(nextSeat);
-            eliminatedNow.push(SEAT_CHAR[nextSeat]);
+            eliminatedByTurn.push(SEAT_CHAR[nextSeat]);
             nextSeat = this.nextAliveSeat(nextSeat);
             continue;
           } else {
@@ -1029,15 +1062,7 @@ export class FourWayEngine {
     }
 
     if (this.turn === 0) this.fullmove += 1;
-    if (matedAny) san += '#';
-    else if (checkedAny) san += '+';
-
-    return {
-      eliminatedNow,
-      capturedPiece: capType > 0 ? (TYPE_TO_SYM[capType] as PieceSymbol) : undefined,
-      capturedSeat: capSeat >= 0 ? SEAT_CHAR[capSeat] : undefined,
-      san,
-    };
+    return { checkedAny, matedAny, eliminatedByTurn };
   }
 
   public getStandings(): FourWayStanding[] {
@@ -1308,6 +1333,61 @@ export class FourWayEngine {
     return { cp: whiteRel, mate: null, fourWayShares: shares };
   }
 
+  /** Counts how many valuable enemy pieces `sq` attacks after moving there (for fork/brilliant heuristics) */
+  public countAttackedEnemyPiecesFrom(sq: number, seat: number): { count: number; totalCp: number; hitsKingZone: boolean } {
+    const cell = this.board[sq];
+    if (cell === FW_EMPTY || fwSeatOf(cell) !== seat) return { count: 0, totalCp: 0, hitsKingZone: false };
+    const type = fwTypeOf(cell);
+    const r = Math.floor(sq / 14);
+    const c = sq % 14;
+    const maxR = this.maxSlideRange();
+    let count = 0;
+    let totalCp = 0;
+    let hitsKingZone = false;
+
+    const inspectSq = (tr: number, tc: number) => {
+      if (!isFourWayPlayable(tr, tc)) return;
+      const tSq = tr * 14 + tc;
+      const tCell = this.board[tSq];
+      if (tCell !== FW_EMPTY && fwSeatOf(tCell) !== seat && !this.eliminated[fwSeatOf(tCell)]) {
+        const tType = fwTypeOf(tCell);
+        if (tType >= FW_KNIGHT) {
+          count++;
+          totalCp += tType === FW_KING ? 900 : FW_PIECE_CP[tType];
+        }
+        if (tType === FW_KING) hitsKingZone = true;
+      }
+      for (let o = 0; o < 4; o++) {
+        if (o === seat || this.eliminated[o] || this.kingSq[o] < 0) continue;
+        const kr = Math.floor(this.kingSq[o] / 14);
+        const kc = this.kingSq[o] % 14;
+        if (Math.abs(tr - kr) <= 1 && Math.abs(tc - kc) <= 1) {
+          hitsKingZone = true;
+        }
+      }
+    };
+
+    if (type === FW_KNIGHT) {
+      for (const [dr, dc] of KNIGHT_OFFS) inspectSq(r + dr, c + dc);
+    } else if (type === FW_PAWN) {
+      for (const [dr, dc] of PAWN_SPEC[seat].caps) inspectSq(r + dr, c + dc);
+    } else if (type === FW_KING) {
+      for (const [dr, dc] of QUEEN_DIRS) inspectSq(r + dr, c + dc);
+    } else {
+      const dirs = type === FW_BISHOP ? BISHOP_DIRS : type === FW_ROOK ? ROOK_DIRS : QUEEN_DIRS;
+      for (const [dr, dc] of dirs) {
+        for (let step = 1; step <= maxR; step++) {
+          const tr = r + dr * step;
+          const tc = c + dc * step;
+          if (!isFourWayPlayable(tr, tc)) break;
+          inspectSq(tr, tc);
+          if (this.board[tr * 14 + tc] !== FW_EMPTY) break;
+        }
+      }
+    }
+    return { count, totalCp, hitsKingZone };
+  }
+
   /**
    * 4-Player Paranoid Tactical Search:
    * Evaluates candidate moves for `rootSeat` by looking ahead at the immediate next opponent's
@@ -1320,9 +1400,19 @@ export class FourWayEngine {
       aggression?: number;
       kingHunt?: number;
       pacifist?: number;
-      customConfig?: CustomBotConfig;
+      brilliantHunter?: boolean;
+      sinisterTrap?: boolean;
+      drawSeeker?: boolean;
     },
-  ): Array<{ move: FourWayMove; score: number; eliminates: number; givesCheck: boolean }> {
+  ): Array<{
+    move: FourWayMove;
+    score: number;
+    rawScore: number;
+    eliminates: number;
+    givesCheck: boolean;
+    isSacrifice: boolean;
+    forkTargets: number;
+  }> {
     const legal = this.generateLegalMoves(seat);
     if (legal.length === 0) return [];
 
@@ -1348,47 +1438,60 @@ export class FourWayEngine {
     };
 
     const ordered = [...legal].sort((a, b) => quickScore(b) - quickScore(a));
-    const results: Array<{ move: FourWayMove; score: number; eliminates: number; givesCheck: boolean }> = [];
-    const custom = personality?.customConfig;
+    const results: Array<{
+      move: FourWayMove;
+      score: number;
+      rawScore: number;
+      eliminates: number;
+      givesCheck: boolean;
+      isSacrifice: boolean;
+      forkTargets: number;
+    }> = [];
     const startMs = performance.now();
     const timeBudgetMs = depth >= 2 ? 150 : 55;
 
     for (let i = 0; i < ordered.length; i++) {
       const m = ordered[i];
       const movedType = fwTypeOf(this.board[m.from]);
-      const movedSym = TYPE_TO_SYM[movedType] as PieceSymbol;
       const capCell = m.isCapture ? (m.isEp ? this.board[m.epVictimSq] : this.board[m.to]) : FW_EMPTY;
       const capType = capCell !== FW_EMPTY ? fwTypeOf(capCell) : 0;
-      const capSym = capType > 0 ? (TYPE_TO_SYM[capType] as PieceSymbol) : undefined;
 
       const applied = this.applyMove(m);
       const eliminates = applied.eliminatedNow.length;
       const givesCheck = applied.san.endsWith('+') || applied.san.endsWith('#');
+      const landingAttacked = this.isSquareAttackedByAnyOpponent(m.to, seat);
+      const netStaticOffer = FW_PIECE_CP[movedType] - (capType > 0 ? FW_PIECE_CP[capType] : 0);
+      let isSacrifice = false;
+      if (movedType >= FW_KNIGHT && movedType !== FW_KING && landingAttacked && netStaticOffer >= 200) {
+        // Verify an opponent can actually LEGALLY capture the offered piece (not blocked by check or pin)
+        if (this.turn !== seat) {
+          const nextOppLegal = this.generateLegalMoves(this.turn);
+          isSacrifice = nextOppLegal.some((om) => om.to === m.to && om.isCapture);
+        }
+      }
+      const threats = this.countAttackedEnemyPiecesFrom(m.to, seat);
 
-      let score: number;
+      let rawScore: number;
       const aliveAfter = this.getAliveSeats();
       if (aliveAfter.length === 1 && aliveAfter[0] === seat) {
-        score = 40000;
+        rawScore = 40000;
       } else {
-        score = this.evaluateRelative(seat);
+        rawScore = this.evaluateRelative(seat);
 
         // Checkmate elimination is huge in 4-Way Chess
-        if (eliminates > 0) score += eliminates * 1850;
+        if (eliminates > 0) rawScore += eliminates * 1850;
 
         // Avoid needless 1-for-1 equal trades when 3+ players are still alive
         if (m.isCapture && aliveBefore >= 3 && capType > 0 && FW_PIECE_CP[capType] <= FW_PIECE_CP[movedType]) {
-          const recaptured = this.isSquareAttackedByAnyOpponent(m.to, seat);
-          if (recaptured) score -= 55;
+          if (landingAttacked) rawScore -= 55;
         }
 
         // Depth-2 Paranoid Lookahead: check the immediate next active opponent's sharpest reply
-        // (especially captures against `seat`'s pieces, checks against `seat`, or checkmate!)
         if (depth >= 2 && i < 28 && performance.now() - startMs < timeBudgetMs && this.turn !== seat) {
           const oppSeat = this.turn;
           const oppMoves = this.generateLegalMoves(oppSeat);
           if (oppMoves.length > 0) {
-            // Focus on opponent's tactical moves that directly impact `seat` (captures of `seat`, promotions, or top checks)
-            let worstForMe = score;
+            let worstForMe = rawScore;
             const oppSnap = this.snapshot();
             let checkedCount = 0;
 
@@ -1399,69 +1502,65 @@ export class FourWayEngine {
               if (!hitsMe && !om.promo && !om.isCapture) continue;
               checkedCount++;
 
-              const oppApplied = this.applyMove(om);
-              let replyEval: number;
-              if (this.eliminated[seat]) {
-                replyEval = -35000;
-              } else if (oppApplied.eliminatedNow.length > 0) {
-                replyEval = this.evaluateRelative(seat);
-              } else {
-                replyEval = this.evaluateRelative(seat);
-              }
+              this.applyMove(om);
+              const replyEval = this.eliminated[seat] ? -35000 : this.evaluateRelative(seat);
               if (replyEval < worstForMe) worstForMe = replyEval;
               this.restore(oppSnap);
             }
 
-            // Blend static multi-opponent evaluation with immediate opponent's worst tactical refutation
-            score = Math.round(score * 0.28 + worstForMe * 0.72);
+            rawScore = Math.round(rawScore * 0.28 + worstForMe * 0.72);
           }
         }
       }
+
+      let score = rawScore;
 
       // Personality shaping
       if (personality?.aggression) {
         if (m.isCapture) score += Math.round(32 * personality.aggression);
         if (givesCheck) score += Math.round(52 * personality.aggression);
       }
-      if (personality?.kingHunt && givesCheck) {
-        score += Math.round(65 * personality.kingHunt);
+      if (personality?.kingHunt) {
+        if (givesCheck) score += Math.round(75 * personality.kingHunt);
+        if (threats.hitsKingZone) score += Math.round(44 * personality.kingHunt);
+      }
+      if (personality?.brilliantHunter) {
+        // Mr. Brilliant hunts multi-target forks, sharp checks, and sound tactical sacrifices!
+        if (threats.count >= 2) score += 110 + Math.min(120, Math.round(threats.totalCp * 0.08));
+        if (isSacrifice && (givesCheck || threats.count >= 2 || m.isCapture)) score += 135;
+        if (eliminates > 0) score += 260;
+      }
+      if (personality?.sinisterTrap) {
+        // The Sinister hunts Queens/Rooks, stalks enemy Kings, and sets venomous tactical bait!
+        if (capType === FW_QUEEN || capType === FW_ROOK) score += 110;
+        if (threats.hitsKingZone) score += 85;
+        if (threats.count >= 2) score += 95;
+        if (givesCheck) score += 65;
+        if (isSacrifice && threats.hitsKingZone) score += 90;
       }
       if (personality?.pacifist) {
         if (m.isCapture) score -= Math.round(65 * personality.pacifist);
-        if (givesCheck) score -= Math.round(45 * personality.pacifist);
-        if (m.isCastle) score += 90;
+        if (givesCheck) score -= Math.round(55 * personality.pacifist);
+        if (m.isCastle) score += 110;
+      }
+      if (personality?.drawSeeker) {
+        // Draw-Fish actively simplifies imbalances and seeks quiet, solid fortress positions
+        if (m.isCapture && capType >= FW_ROOK && movedType >= FW_ROOK) score += 65; // Trade heavy pieces!
+        if (givesCheck && eliminates === 0) score -= 70;
+        if (eliminates > 0) score -= 1200; // Draw-Fish hates knocking players out unless forced
+        if (m.isCastle) score += 120;
+        if (landingAttacked) score -= 50;
       }
 
-      // Custom AI prompt preferences
-      if (custom) {
-        const pw = custom.pieces[movedSym];
-        if (pw) {
-          if (pw.favorite !== 0) score += Math.round(pw.favorite * 48);
-          if (pw.protect > 0 && this.isSquareAttackedByAnyOpponent(m.to, seat)) {
-            score -= Math.round(pw.protect * 165);
-          }
-          if (pw.sacrifice > 0 && this.isSquareAttackedByAnyOpponent(m.to, seat) && (givesCheck || m.isCapture)) {
-            score += Math.round(pw.sacrifice * 75);
-          }
-        }
-        if (capSym && custom.pieces[capSym]?.huntEnemy > 0) {
-          score += Math.round(custom.pieces[capSym].huntEnemy * 115);
-        }
-        if (custom.checkWeight > 0 && givesCheck) {
-          score += Math.round(custom.checkWeight * 68);
-        }
-        if (custom.aggression !== 0 && (m.isCapture || givesCheck)) {
-          score += Math.round(custom.aggression * 35);
-        }
-        if (custom.castlingPreference !== 0 && m.isCastle) {
-          score += Math.round(custom.castlingPreference * 95);
-        }
-        if (custom.promotionGreed > 0 && movedType === FW_PAWN) {
-          score += Math.round(custom.promotionGreed * 28);
-        }
-      }
-
-      results.push({ move: m, score, eliminates, givesCheck });
+      results.push({
+        move: m,
+        score,
+        rawScore,
+        eliminates,
+        givesCheck,
+        isSacrifice,
+        forkTargets: threats.count,
+      });
       this.restore(baseSnap);
     }
 
@@ -1477,6 +1576,298 @@ export const SEAT_LABELS: Record<FourWayColor, string> = {
   d: 'Dark Grey',
 };
 
+const FW_PIECE_NAMES: Record<number, string> = {
+  [FW_PAWN]: 'Pawn',
+  [FW_KNIGHT]: 'Knight',
+  [FW_BISHOP]: 'Bishop',
+  [FW_ROOK]: 'Rook',
+  [FW_QUEEN]: 'Queen',
+  [FW_KING]: 'King',
+};
+
+function fwShuffle<T>(arr: T[]): T[] {
+  const out = [...arr];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
+
+/**
+ * Generates an authentic, 100% engine-valid Cheat GPT illegal move on the 14x14 4-Way Cross Board.
+ */
+export function generateFourWayCheatMove(
+  fwEngine: FourWayEngine,
+  fen: string,
+  modifiers: GameModifierId[] = [],
+): Extract<BotMoveResponse, { kind: 'cheat' }> | null {
+  fwEngine.loadFen(fen, modifiers);
+  const seat = fwEngine.turn;
+  if (fwEngine.eliminated[seat]) return null;
+
+  const baseSnap = fwEngine.snapshot();
+  const seatLabel = SEAT_LABELS[SEAT_CHAR[seat]];
+
+  const friendly: Array<{ sq: number; r: number; c: number; type: number }> = [];
+  const enemies: Array<{ sq: number; r: number; c: number; type: number; owner: number }> = [];
+  const empties: Array<{ sq: number; r: number; c: number; isCenter: boolean }> = [];
+
+  for (let r = 0; r < 14; r++) {
+    for (let c = 0; c < 14; c++) {
+      if (!isFourWayPlayable(r, c)) continue;
+      const sq = r * 14 + c;
+      const cell = fwEngine.board[sq];
+      if (cell === FW_EMPTY) {
+        empties.push({ sq, r, c, isCenter: r >= 3 && r <= 10 && c >= 3 && c <= 10 });
+      } else {
+        const owner = fwSeatOf(cell);
+        const type = fwTypeOf(cell);
+        if (owner === seat) {
+          friendly.push({ sq, r, c, type });
+        } else if (!fwEngine.eliminated[owner]) {
+          enemies.push({ sq, r, c, type, owner });
+        }
+      }
+    }
+  }
+
+  const commitCheatIfSafe = (
+    fromSq: number,
+    toSq: number,
+    pieceType: number,
+    sanBase: string,
+    comment: string,
+    detailed: string,
+    mutate: () => void,
+  ): Extract<BotMoveResponse, { kind: 'cheat' }> | null => {
+    fwEngine.restore(baseSnap);
+    mutate();
+
+    // Ensure Cheat GPT didn't delete any active player's King or leave its own King in check
+    for (let s = 0; s < 4; s++) {
+      if (fwEngine.eliminated[s]) continue;
+      let foundKing = -1;
+      for (let sq = 0; sq < 196; sq++) {
+        if (fwEngine.board[sq] === fwMakePiece(s, FW_KING)) {
+          foundKing = sq;
+          break;
+        }
+      }
+      if (foundKing < 0) {
+        fwEngine.restore(baseSnap);
+        return null;
+      }
+      fwEngine.kingSq[s] = foundKing;
+    }
+
+    if (!fwEngine.isCaptureKing() && fwEngine.isInCheck(seat)) {
+      fwEngine.restore(baseSnap);
+      return null;
+    }
+
+    fwEngine.sanitizeCastlingRights();
+    fwEngine.ep = fwEngine.ep.filter((e) => e.owner !== seat);
+    fwEngine.halfmove = 0;
+    const { checkedAny, matedAny } = fwEngine.finalizeTurnAfterMutation(seat);
+    const fenAfter = fwEngine.toFen();
+    const evalAfter = fwEngine.computeEvalScore();
+    const san = `${sanBase}${matedAny ? '#' : checkedAny ? '+' : ''}`;
+    const pieceSym = (TYPE_TO_SYM[pieceType] || 'q') as PieceSymbol;
+
+    return {
+      kind: 'cheat',
+      fenAfter,
+      from: fwSqToAlg(fromSq),
+      to: fwSqToAlg(toSq),
+      san,
+      piece: pieceSym,
+      comment,
+      detailedExplanation: detailed,
+      evalAfter,
+    };
+  };
+
+  const strategies = fwShuffle([
+    'summon',
+    'summon',
+    'move-opponent',
+    'move-opponent',
+    'knight-as-bishop',
+    'teleport',
+    'early-promote',
+    'friendly-fire',
+  ]);
+
+  for (const strat of strategies) {
+    if (strat === 'summon') {
+      const centerEmpties = fwShuffle(empties.filter((e) => e.isCenter));
+      const pool = centerEmpties.length > 0 ? centerEmpties : fwShuffle(empties);
+      const summonTypes = fwShuffle([FW_QUEEN, FW_QUEEN, FW_ROOK, FW_KNIGHT]);
+      for (const spot of pool.slice(0, 14)) {
+        const sType = summonTypes[0];
+        const alg = fwSqToAlg(spot.sq);
+        const name = FW_PIECE_NAMES[sType];
+        const res = commitCheatIfSafe(
+          spot.sq,
+          spot.sq,
+          sType,
+          `${TYPE_TO_CHAR[sType]}@${alg}`,
+          `Cheat GPT hallucinated a brand-new ${name} onto ${alg}!`,
+          `${seatLabel} (Cheat GPT) materialized a ${name} straight onto ${alg} out of thin air — completely ignoring 4-Way Chess rules.`,
+          () => {
+            fwEngine.board[spot.sq] = fwMakePiece(seat, sType);
+          },
+        );
+        if (res) return res;
+      }
+    }
+
+    if (strat === 'move-opponent') {
+      const victims = fwShuffle(enemies.filter((e) => e.type !== FW_KING));
+      const dests = fwShuffle(empties.filter((e) => e.isCenter));
+      for (const v of victims.slice(0, 8)) {
+        const dest = dests[0];
+        if (!dest) break;
+        const ownerName = SEAT_LABELS[SEAT_CHAR[v.owner]];
+        const fromAlg = fwSqToAlg(v.sq);
+        const toAlg = fwSqToAlg(dest.sq);
+        const pName = FW_PIECE_NAMES[v.type];
+        const res = commitCheatIfSafe(
+          v.sq,
+          dest.sq,
+          v.type,
+          `${TYPE_TO_CHAR[v.type] || ''}${toAlg}?!`,
+          `Cheat GPT hijacked ${ownerName}'s ${pName} on ${fromAlg} and moved it to ${toAlg}!`,
+          `Forgetting which army it controls, ${seatLabel} (Cheat GPT) reached across the 4-Way board and moved ${ownerName}'s ${pName} from ${fromAlg} to ${toAlg} on its own turn.`,
+          () => {
+            fwEngine.board[dest.sq] = fwEngine.board[v.sq];
+            fwEngine.board[v.sq] = FW_EMPTY;
+          },
+        );
+        if (res) return res;
+      }
+    }
+
+    if (strat === 'knight-as-bishop') {
+      const knights = fwShuffle(friendly.filter((p) => p.type === FW_KNIGHT));
+      for (const kn of knights) {
+        for (const [dr, dc] of fwShuffle([...BISHOP_DIRS])) {
+          for (const dist of [2, 3, 4]) {
+            const tr = kn.r + dr * dist;
+            const tc = kn.c + dc * dist;
+            if (!isFourWayPlayable(tr, tc)) continue;
+            const tSq = tr * 14 + tc;
+            const target = fwEngine.board[tSq];
+            if (target !== FW_EMPTY && (fwSeatOf(target) === seat || fwTypeOf(target) === FW_KING)) continue;
+            const isCap = target !== FW_EMPTY;
+            const fromAlg = fwSqToAlg(kn.sq);
+            const toAlg = fwSqToAlg(tSq);
+            const capPts = isCap ? FW_PIECE_POINTS[fwTypeOf(target)] : 0;
+            const res = commitCheatIfSafe(
+              kn.sq,
+              tSq,
+              FW_KNIGHT,
+              `N${isCap ? 'x' : ''}${toAlg}`,
+              `Cheat GPT slid its Knight diagonally like a Bishop (${fromAlg}→${toAlg})!`,
+              `${seatLabel} (Cheat GPT) decided its Knight on ${fromAlg} is actually a Bishop and glided ${dist} squares diagonally to ${toAlg}.`,
+              () => {
+                fwEngine.board[tSq] = fwEngine.board[kn.sq];
+                fwEngine.board[kn.sq] = FW_EMPTY;
+                if (capPts > 0) fwEngine.scores[seat] += capPts;
+              },
+            );
+            if (res) return res;
+          }
+        }
+      }
+    }
+
+    if (strat === 'teleport') {
+      const movers = fwShuffle(friendly.filter((p) => p.type !== FW_KING && p.type !== FW_PAWN));
+      const enemyTargets = fwShuffle(enemies.filter((e) => e.type !== FW_KING && e.type >= FW_KNIGHT));
+      const candidateSqs = [
+        ...enemyTargets.slice(0, 6).map((e) => e.sq),
+        ...fwShuffle(empties.filter((e) => e.isCenter)).slice(0, 6).map((e) => e.sq),
+      ];
+      for (const m of movers.slice(0, 5)) {
+        for (const tSq of candidateSqs) {
+          if (tSq === m.sq) continue;
+          const dist = Math.abs(Math.floor(tSq / 14) - m.r) + Math.abs((tSq % 14) - m.c);
+          if (dist < 4) continue;
+          const target = fwEngine.board[tSq];
+          if (target !== FW_EMPTY && (fwSeatOf(target) === seat || fwTypeOf(target) === FW_KING)) continue;
+          const isCap = target !== FW_EMPTY;
+          const capPts = isCap ? FW_PIECE_POINTS[fwTypeOf(target)] : 0;
+          const fromAlg = fwSqToAlg(m.sq);
+          const toAlg = fwSqToAlg(tSq);
+          const pName = FW_PIECE_NAMES[m.type];
+          const res = commitCheatIfSafe(
+            m.sq,
+            tSq,
+            m.type,
+            `${TYPE_TO_CHAR[m.type]}${isCap ? 'x' : ''}${toAlg}`,
+            `Cheat GPT teleported its ${pName} across the 4-Way board (${fromAlg}→${toAlg})!`,
+            `Ignoring geometry and every piece in the way, ${seatLabel} (Cheat GPT) warped its ${pName} from ${fromAlg} straight to ${toAlg}${isCap ? ', deleting an opponent piece on arrival' : ''}.`,
+            () => {
+              fwEngine.board[tSq] = fwEngine.board[m.sq];
+              fwEngine.board[m.sq] = FW_EMPTY;
+              if (capPts > 0) fwEngine.scores[seat] += capPts;
+            },
+          );
+          if (res) return res;
+        }
+      }
+    }
+
+    if (strat === 'early-promote') {
+      const pawns = fwShuffle(friendly.filter((p) => p.type === FW_PAWN));
+      for (const p of pawns.slice(0, 6)) {
+        const alg = fwSqToAlg(p.sq);
+        const res = commitCheatIfSafe(
+          p.sq,
+          p.sq,
+          FW_QUEEN,
+          `${alg}=Q`,
+          `Cheat GPT promoted its Pawn on ${alg} into a Queen without crossing the board!`,
+          `${seatLabel} (Cheat GPT) got impatient waiting for the 8th rank and instantaneously promoted its Pawn on ${alg} into a full Queen in place.`,
+          () => {
+            fwEngine.board[p.sq] = fwMakePiece(seat, FW_QUEEN);
+          },
+        );
+        if (res) return res;
+      }
+    }
+
+    if (strat === 'friendly-fire') {
+      const hitters = fwShuffle(friendly.filter((p) => p.type !== FW_KING && p.type !== FW_PAWN));
+      const ownPawns = fwShuffle(friendly.filter((p) => p.type === FW_PAWN));
+      if (hitters.length > 0 && ownPawns.length > 0) {
+        const h = hitters[0];
+        const p = ownPawns[0];
+        const fromAlg = fwSqToAlg(h.sq);
+        const toAlg = fwSqToAlg(p.sq);
+        const res = commitCheatIfSafe(
+          h.sq,
+          p.sq,
+          h.type,
+          `${TYPE_TO_CHAR[h.type]}x${toAlg}`,
+          `Cheat GPT captured its OWN Pawn on ${toAlg} with its ${FW_PIECE_NAMES[h.type]}!`,
+          `In a bizarre display of friendly fire, ${seatLabel} (Cheat GPT) jumped its ${FW_PIECE_NAMES[h.type]} from ${fromAlg} onto its own Pawn at ${toAlg}.`,
+          () => {
+            fwEngine.board[p.sq] = fwEngine.board[h.sq];
+            fwEngine.board[h.sq] = FW_EMPTY;
+          },
+        );
+        if (res) return res;
+      }
+    }
+  }
+
+  fwEngine.restore(baseSnap);
+  return null;
+}
+
 /**
  * Selects a move for any of the 13 bot personalities in 4-Way Chess!
  */
@@ -1485,36 +1876,84 @@ export function chooseFourWayBotMove(
   fen: string,
   botId: BotId,
   modifiers: GameModifierId[] = [],
-  customConfig?: CustomBotConfig,
 ): BotMoveResponse | null {
   fwEngine.loadFen(fen, modifiers);
   const seat = fwEngine.turn;
 
-  const isLowElo = botId === 'elo-100' || botId === 'elo-500';
+  // Cheat GPT breaks the rules in 4-Way Chess!
+  if (botId === 'cheat-gpt') {
+    const inCheck = fwEngine.isInCheck(seat);
+    const cheatChance = fwEngine.fullmove <= 1 ? 0.34 : inCheck ? 0.52 : 0.46;
+    if (Math.random() < cheatChance) {
+      const cheat = generateFourWayCheatMove(fwEngine, fen, modifiers);
+      if (cheat) return cheat;
+    }
+    fwEngine.loadFen(fen, modifiers);
+  }
+
+  const isLowElo = botId === 'elo-100' || botId === 'elo-500' || botId === 'cheat-gpt';
   const depth = isLowElo ? 1 : 2;
 
   const personality =
-    botId === 'mr-brilliant'
-      ? { aggression: 1.35, kingHunt: 0.9 }
-      : botId === 'the-sinister'
-        ? { aggression: 1.2, kingHunt: 1.5 }
+    botId === 'mr-brilliant' || botId === 'witty-alien'
+      ? { aggression: 1.45, kingHunt: 1.05, brilliantHunter: true }
+      : botId === 'the-sinister' || botId === 'mittens'
+        ? { aggression: 1.3, kingHunt: 1.65, sinisterTrap: true }
         : botId === 'draw-fish'
-          ? { pacifist: 1.4 }
-          : botId === 'custom-ai'
-            ? { customConfig }
-            : undefined;
+          ? { pacifist: 1.5, drawSeeker: true }
+          : botId === 'bobby-fischer'
+            ? { aggression: 0.75, kingHunt: 0.65 }
+            : botId === 'levy-rozman'
+              ? { aggression: 0.9, kingHunt: 0.7 }
+              : botId === 'hikaru-nakamura'
+                ? { aggression: 0.65, kingHunt: 0.5 }
+                : undefined;
 
   const scored = fwEngine.scoreCandidateMoves(seat, depth, personality);
   if (scored.length === 0) return null;
 
   let chosen = scored[0];
 
-  if (botId === 'worst-fish' || (botId === 'custom-ai' && customConfig?.targetQuality === 'worst')) {
-    // Pick among the absolute worst legal moves
-    const tailStart = Math.max(0, scored.length - Math.min(3, scored.length));
-    chosen = scored[tailStart + Math.floor(Math.random() * (scored.length - tailStart))];
+  if (botId === 'worst-fish') {
+    // Pick the absolute worst legal move (sorted by raw objective eval so it truly blunders material & king safety!)
+    const byWorst = [...scored].sort((a, b) => a.rawScore - b.rawScore);
+    const poolSize = Math.min(2, byWorst.length);
+    chosen = Math.random() < 0.78 ? byWorst[0] : byWorst[Math.floor(Math.random() * poolSize)];
+  } else if (botId === 'draw-fish') {
+    // Draw-Fish seeks the quietest, most balanced move (closest to 0 relative eval, avoiding wild swings & knockouts)
+    const nonMate = scored.filter((c) => c.eliminates === 0 && c.rawScore > -2500);
+    const candidates = nonMate.length > 0 ? nonMate : scored;
+    let bestDrawDist = Infinity;
+    for (const c of candidates) {
+      const dist = Math.abs(c.rawScore) + (c.givesCheck ? 90 : 0) - (c.move.isCastle ? 110 : 0);
+      if (dist < bestDrawDist) {
+        bestDrawDist = dist;
+        chosen = c;
+      }
+    }
+  } else if (botId === 'mr-brilliant' || botId === 'witty-alien') {
+    // Prefer flashy sound sacrifices / multi-target forks / knockouts within 95cp of the best objective move
+    const bestRaw = Math.max(...scored.map((c) => c.rawScore));
+    const flashy = scored.filter(
+      (c) =>
+        (c.isSacrifice || c.forkTargets >= 2 || c.eliminates > 0) &&
+        c.rawScore >= bestRaw - 95,
+    );
+    chosen = flashy[0] ?? scored[0];
+  } else if (botId === 'mittens') {
+    // Mittens picks the absolute strongest trapping/choking move with zero mercy
+    chosen = scored[0];
+  } else if (botId === 'the-sinister') {
+    // Prefer venomous checks, King-zone strikes, and top tactical aggression
+    const bestScore = scored[0].score;
+    const pool = scored.filter((c) => bestScore - c.score <= 25).slice(0, 2);
+    chosen = pool[Math.floor(Math.random() * Math.max(1, pool.length))] ?? scored[0];
+  } else if (botId === 'cheat-gpt') {
+    // When Cheat GPT plays a legal move, it plays loosely like a chaotic ~1050 Elo player
+    const bestRaw = Math.max(...scored.map((c) => c.rawScore));
+    const pool = scored.filter((c) => bestRaw - c.rawScore <= 260).slice(0, 8);
+    chosen = pool[Math.floor(Math.random() * Math.max(1, pool.length))] ?? scored[0];
   } else if (botId === 'elo-100') {
-    // Beginner: plays very loosely, often misses multi-opponent threats
     const pool = scored.slice(0, Math.min(scored.length, Math.max(6, Math.ceil(scored.length * 0.65))));
     chosen = pool[Math.floor(Math.random() * pool.length)];
   } else if (botId === 'elo-500') {
@@ -1532,36 +1971,53 @@ export function chooseFourWayBotMove(
     const bestScore = scored[0].score;
     const pool = scored.filter((c) => bestScore - c.score <= 45).slice(0, 3);
     chosen = pool[Math.floor(Math.random() * Math.max(1, pool.length))] ?? scored[0];
-  } else if (botId === 'custom-ai' && customConfig) {
+  } else if (botId === 'elo-2500' || botId === 'bobby-fischer' || botId === 'hikaru-nakamura') {
     const bestScore = scored[0].score;
-    if (customConfig.targetQuality === 'blunder') {
-      const bad = scored.filter((c) => bestScore - c.score >= 220);
-      chosen = bad[Math.floor(Math.random() * Math.max(1, bad.length))] ?? scored[scored.length - 1];
-    } else if (customConfig.targetQuality === 'mistake') {
-      const mid = scored.filter((c) => bestScore - c.score >= 120 && bestScore - c.score <= 280);
-      chosen = mid[0] ?? scored[Math.min(scored.length - 1, 3)];
-    } else if (customConfig.targetQuality === 'inaccuracy') {
-      const inac = scored.filter((c) => bestScore - c.score >= 55 && bestScore - c.score <= 145);
-      chosen = inac[0] ?? scored[Math.min(scored.length - 1, 2)];
-    } else if (customConfig.targetElo < 1800) {
-      const tol = Math.max(35, Math.round((2000 - customConfig.targetElo) * 0.16));
-      const pool = scored.filter((c) => bestScore - c.score <= tol).slice(0, 5);
-      chosen = pool[Math.floor(Math.random() * Math.max(1, pool.length))] ?? scored[0];
-    }
-  } else if (botId === 'elo-2500' || botId === 'mr-brilliant' || botId === 'the-sinister' || botId === 'cheat-gpt') {
-    // Small variety among near-equal top moves
+    const pool = scored.filter((c) => bestScore - c.score <= 18).slice(0, 2);
+    chosen = pool[Math.floor(Math.random() * Math.max(1, pool.length))] ?? scored[0];
+  } else if (botId === 'levy-rozman') {
     const bestScore = scored[0].score;
-    const pool = scored.filter((c) => bestScore - c.score <= 20).slice(0, 2);
+    const pool = scored.filter((c) => bestScore - c.score <= 36).slice(0, 3);
     chosen = pool[Math.floor(Math.random() * Math.max(1, pool.length))] ?? scored[0];
   }
-  // Stockfish & Draw-Fish always take scored[0]
+  // Stockfish and Magnus Carlsen always take scored[0]
 
   fwEngine.applyMove(chosen.move);
   const evalAfter = fwEngine.computeEvalScore();
+
+  // Hikaru predictive premove in 4-Way Chess: anticipate the table and queue a 0.1s move
+  let predictedPremove: BotPredictedPremove | undefined;
+  if (botId === 'hikaru-nakamura' && Math.random() < 0.45 && !fwEngine.eliminated[seat]) {
+    const snap = fwEngine.snapshot();
+    // Simulate active opponents' quick top moves until it returns to Hikaru's seat
+    let lastOppUci = '';
+    for (let step = 0; step < 3 && fwEngine.turn !== seat; step++) {
+      const oppScored = fwEngine.scoreCandidateMoves(fwEngine.turn, 1);
+      if (oppScored.length === 0) break;
+      lastOppUci = fwMoveToUci(oppScored[0].move);
+      fwEngine.applyMove(oppScored[0].move);
+    }
+    if (fwEngine.turn === seat && !fwEngine.eliminated[seat]) {
+      const myNext = fwEngine.scoreCandidateMoves(seat, 1);
+      if (myNext.length > 0) {
+        const pm = myNext[0].move;
+        predictedPremove = {
+          predictedOpponentUci: lastOppUci,
+          uci: fwMoveToUci(pm),
+          from: fwSqToAlg(pm.from),
+          to: fwSqToAlg(pm.to),
+          promotion: pm.promo ? (TYPE_TO_SYM[pm.promo] as AnyPieceSymbol) : undefined,
+        };
+      }
+    }
+    fwEngine.restore(snap);
+  }
+
   return {
     kind: 'normal',
     uci: fwMoveToUci(chosen.move),
     evalAfter,
+    predictedPremove,
   };
 }
 
@@ -1585,6 +2041,7 @@ export function analyzeFourWayMove(
 ): FourWayMoveAnalysis {
   fwEngine.loadFen(fenBefore, modifiers);
   const moverSeat = fwEngine.turn;
+  const wasInCheckBefore = fwEngine.isInCheck(moverSeat);
   const moverLabel = SEAT_LABELS[SEAT_CHAR[moverSeat]];
   const evalBefore = fwEngine.computeEvalScore();
 
@@ -1607,15 +2064,28 @@ export function analyzeFourWayMove(
   const playedScore = played?.score ?? bestScore;
   const loss = Math.max(0, bestScore - playedScore);
   const isTopMove = best && fwMoveToUci(best.move) === uci;
-  const secondScore = scored[1]?.score ?? bestScore - 150;
-  const onlyGoodGap = bestScore - secondScore;
+  const hasRealChoice = scored.length >= 2;
+  const secondScore = scored[1]?.score ?? bestScore;
+  const onlyGoodGap = hasRealChoice ? bestScore - secondScore : 0;
 
   let classification: MoveClassification = 'good';
   if (played && played.eliminates > 0) {
-    classification = played.eliminates >= 2 || onlyGoodGap >= 200 ? 'brilliant' : 'great';
-  } else if (isTopMove && onlyGoodGap >= 260 && (played?.givesCheck || played?.move.isCapture)) {
+    classification =
+      hasRealChoice && (played.eliminates >= 2 || (played.isSacrifice && onlyGoodGap >= 200))
+        ? 'brilliant'
+        : 'great';
+  } else if (
+    hasRealChoice &&
+    isTopMove &&
+    played &&
+    played.isSacrifice &&
+    !wasInCheckBefore &&
+    onlyGoodGap >= 180 &&
+    bestScore > -150 &&
+    bestScore < 650
+  ) {
     classification = 'brilliant';
-  } else if (isTopMove && onlyGoodGap >= 150) {
+  } else if (hasRealChoice && isTopMove && onlyGoodGap >= 150) {
     classification = 'great';
   } else if (isTopMove || loss <= 18) {
     classification = 'best';

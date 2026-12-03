@@ -10,6 +10,7 @@ import {
   Maximize2,
   Minimize2,
   Pause,
+  Pencil,
   Play,
   RotateCcw,
   Settings,
@@ -27,10 +28,17 @@ import {
 } from './data/modifiers';
 import {
   CHESS_VARIANTS,
+  CUSTOM_EMPTY_FEN,
   STANDARD_INITIAL_FEN,
   VARIANT_MAP,
   createInitialFenForVariant,
 } from './data/variants';
+import {
+  applyCustomEditorSquare,
+  moveCustomEditorPiece,
+  setCustomFenTurn,
+  validateCustomBoard,
+} from './engine/customBoard';
 import { engineClient } from './engine/engineClient';
 import {
   applyVariantMoveByUci,
@@ -41,19 +49,16 @@ import {
   getTurnFromFen,
   parseVariantBoard,
 } from './engine/gameSession';
-import {
-  DEFAULT_CUSTOM_BOT_PROMPT,
-  buildCustomBotProfile,
-  compileCustomBotPrompt,
-} from './engine/customBotCompiler';
 import { getOpeningNameForFen } from './engine/openings';
 import type {
   AnyPieceSymbol,
   BoardSquare,
   BotId,
   BotMoveResponse,
+  BotPredictedPremove,
   BotProfile,
   ChessVariant,
+  CustomEditorTool,
   EvalScore,
   FourWayColor,
   FourWaySeatBots,
@@ -71,10 +76,14 @@ import { BotAvatar } from './components/BotAvatar';
 import { BotSelector, type SetupTab } from './components/BotSelector';
 import { ChessBoard } from './components/ChessBoard';
 import { ChessPiece } from './components/ChessPiece';
+import { CustomBoardEditor } from './components/CustomBoardEditor';
 import { EvalBar } from './components/EvalBar';
 import { GameOverModal } from './components/GameOverModal';
 import { MoveBadge } from './components/MoveBadge';
+import { OnlineGameArena } from './components/OnlineGameArena';
+import { OnlineLobby } from './components/OnlineLobby';
 import { SettingsModal } from './components/SettingsModal';
+import { useMultiplayer } from './hooks/useMultiplayer';
 
 const SETTINGS_STORAGE_KEY = 'grandmaster-arena-settings-v1';
 
@@ -112,7 +121,7 @@ function initialEvalForVariant(v: ChessVariant): EvalScore {
   if (v === 'fourway') {
     return { cp: 0, mate: null, fourWayShares: { w: 25, l: 25, b: 25, d: 25 } };
   }
-  return { cp: v === 'tinyhouse' ? 0 : 15, mate: null };
+  return { cp: v === 'tinyhouse' || v === 'custom' ? 0 : 15, mate: null };
 }
 
 function computeBotDelayMs(delaySec: number, jitterRatio: number): number {
@@ -178,11 +187,34 @@ function initialSubMovesFor(mods: GameModifierId[]): number {
 }
 
 export default function App() {
-  const [activeView, setActiveView] = useState<'play' | 'opponents'>('play');
+  const [activeView, setActiveView] = useState<'play' | 'opponents' | 'online'>('play');
+  const [pendingJoinCode, setPendingJoinCode] = useState<string | null>(null);
   const [setupTab, setSetupTab] = useState<SetupTab>('setup');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settings, setSettings] = useState<GameSettings>(loadInitialSettings);
   const [isFullscreen, setIsFullscreen] = useState(false);
+
+  const mp = useMultiplayer(activeView === 'online');
+
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const join = params.get('join');
+      if (join) {
+        const cleaned = join.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+        if (cleaned.length === 6) {
+          setPendingJoinCode(cleaned);
+          setActiveView('online');
+        }
+        params.delete('join');
+        const nextSearch = params.toString();
+        const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+        window.history.replaceState({}, '', nextUrl);
+      }
+    } catch {
+      // Ignore URL parsing errors
+    }
+  }, []);
 
   // Match setup state
   const [matchMode, setMatchMode] = useState<MatchMode>('human-vs-bot');
@@ -231,55 +263,20 @@ export default function App() {
   const [gameOver, setGameOver] = useState<GameOverState | null>(null);
   const [gameOverDismissed, setGameOverDismissed] = useState(false);
 
-  const moveListEndRef = useRef<HTMLDivElement>(null);
-
-  const [customBotPrompt, setCustomBotPrompt] = useState<string>(() => {
-    try {
-      const raw = localStorage.getItem('grandmaster-arena-custom-bot-v1');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (typeof parsed.prompt === 'string' && parsed.prompt.trim()) return parsed.prompt;
-      }
-    } catch {
-      // Ignore storage errors
-    }
-    return DEFAULT_CUSTOM_BOT_PROMPT;
+  // Custom Chess board editor state
+  const [isCustomEditing, setIsCustomEditing] = useState(false);
+  const isCustomEditingRef = useRef(false);
+  const [customEditorTool, setCustomEditorTool] = useState<CustomEditorTool>({
+    kind: 'place',
+    color: 'w',
+    piece: 'q',
   });
-  const [customBotName, setCustomBotName] = useState<string>(() => {
-    try {
-      const raw = localStorage.getItem('grandmaster-arena-custom-bot-v1');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (typeof parsed.name === 'string') return parsed.name;
-      }
-    } catch {
-      // Ignore storage errors
-    }
-    return '';
-  });
+  const savedCustomFenRef = useRef<string>(CUSTOM_EMPTY_FEN);
 
-  const customBotConfig = useMemo(
-    () => compileCustomBotPrompt(customBotPrompt, customBotName),
-    [customBotPrompt, customBotName],
-  );
-  const customBotConfigRef = useRef(customBotConfig);
-  useEffect(() => {
-    customBotConfigRef.current = customBotConfig;
-    try {
-      localStorage.setItem(
-        'grandmaster-arena-custom-bot-v1',
-        JSON.stringify({ prompt: customBotPrompt, name: customBotName }),
-      );
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [customBotConfig, customBotPrompt, customBotName]);
+  const moveListContainerRef = useRef<HTMLDivElement>(null);
+  const botPremovesRef = useRef<Partial<Record<FourWayColor, BotPredictedPremove>>>({});
 
-  const customBotProfile = useMemo(() => buildCustomBotProfile(customBotConfig), [customBotConfig]);
-  const resolveBotProfile = useCallback(
-    (id: BotId) => (id === 'custom-ai' ? customBotProfile : BOT_MAP[id]),
-    [customBotProfile],
-  );
+  const resolveBotProfile = useCallback((id: BotId) => BOT_MAP[id], []);
 
   const activeBot = resolveBotProfile(botId);
   const whiteBot = resolveBotProfile(whiteBotId);
@@ -344,6 +341,10 @@ export default function App() {
   }, [subMovesLeft]);
 
   useEffect(() => {
+    isCustomEditingRef.current = isCustomEditing;
+  }, [isCustomEditing]);
+
+  useEffect(() => {
     initialFenRef.current = initialFen;
   }, [initialFen]);
 
@@ -369,8 +370,12 @@ export default function App() {
     }
   }, [settings.allowPremoves, premove]);
 
+  // Scroll only inside the move list container (never scroll the mobile page viewport!)
   useEffect(() => {
-    moveListEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    const el = moveListContainerRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
   }, [moves.length]);
 
   useEffect(() => {
@@ -440,7 +445,10 @@ export default function App() {
 
   // Commit a variant-legal UCI move (player or bot) and kick off async classification + eval bar update
   const commitUciMove = useCallback(
-    (uci: string): boolean => {
+    (
+      uci: string,
+      premoveMeta?: { isBotPremove?: boolean; premovePredictionHit?: boolean; botTaunt?: string },
+    ): boolean => {
       const currentVariant = variantRef.current;
       const activeModifiers = modifiersRef.current;
       const currentSubMoves = subMovesLeftRef.current;
@@ -503,6 +511,9 @@ export default function App() {
         fenAfter,
         evalAfter: evalScoreRef.current,
         openingName,
+        isBotPremove: premoveMeta?.isBotPremove,
+        premovePredictionHit: premoveMeta?.premovePredictionHit,
+        botTaunt: premoveMeta?.botTaunt,
       };
 
       liveFenRef.current = fenAfter;
@@ -510,7 +521,11 @@ export default function App() {
       movesRef.current = [...movesRef.current, newRecord];
       setLiveFen(fenAfter);
       setSubMovesLeft(nextSubMovesLeft);
-      setMoves(movesRef.current);
+      setMoves((prev) => {
+        const next = [...prev, newRecord];
+        movesRef.current = next;
+        return next;
+      });
       setViewPly(null);
       setSelectedDropPiece(null);
 
@@ -547,8 +562,8 @@ export default function App() {
         .then((analysis) => {
           if (sessionRef.current !== currentSession) return;
           setEvalScore(analysis.evalAfter);
-          setMoves((prev) =>
-            prev.map((m) =>
+          setMoves((prev) => {
+            const next = prev.map((m) =>
               m.ply === ply
                 ? {
                     ...m,
@@ -562,8 +577,10 @@ export default function App() {
                     pvSan: analysis.pvSan,
                   }
                 : m,
-            ),
-          );
+            );
+            movesRef.current = next;
+            return next;
+          });
           if (analysis.classification === 'brilliant') {
             soundEngine.play('brilliant');
           }
@@ -656,7 +673,11 @@ export default function App() {
       setEvalScore(cheat.evalAfter);
       setLiveFen(cheat.fenAfter);
       setSubMovesLeft(nextSubMoves);
-      setMoves(movesRef.current);
+      setMoves((prev) => {
+        const next = [...prev, newRecord];
+        movesRef.current = next;
+        return next;
+      });
       setViewPly(null);
       setSelectedDropPiece(null);
       setCoinFlipNotice(null);
@@ -676,7 +697,7 @@ export default function App() {
   useEffect(() => {
     clearBotTimer();
 
-    if (gameOver) {
+    if (gameOver || activeView === 'online' || (variantRef.current === 'custom' && isCustomEditing)) {
       setBotThinking(false);
       return;
     }
@@ -684,8 +705,10 @@ export default function App() {
     const isFourWay = variantRef.current === 'fourway';
 
     let botToMove: BotId | null = null;
+    let botSeatKey: FourWayColor = 'w';
     if (isFourWay) {
       const fwTurn = getFourWayTurnFromFen(liveFenRef.current);
+      botSeatKey = fwTurn;
       if (matchMode === 'bot-vs-bot') {
         if (botMatchPaused || activeView !== 'play') {
           setBotThinking(false);
@@ -697,6 +720,7 @@ export default function App() {
       }
     } else {
       const turn = getTurnFromFen(liveFenRef.current);
+      botSeatKey = turn;
       if (matchMode === 'bot-vs-bot') {
         if (botMatchPaused || activeView !== 'play') {
           setBotThinking(false);
@@ -719,6 +743,78 @@ export default function App() {
     const currentSubMoves = subMovesLeftRef.current;
     const fen = liveFenRef.current;
     const historyFens = [initialFenRef.current, ...movesRef.current.map((m) => m.fenAfter)];
+
+    const runHumanPremoveIfReady = () => {
+      const isHumanTurnNow =
+        variantRef.current === 'fourway'
+          ? getFourWayTurnFromFen(liveFenRef.current) === fourWayPlayerColor
+          : getTurnFromFen(liveFenRef.current) === playerColor;
+      if (matchMode === 'human-vs-bot' && isHumanTurnNow) {
+        const queued = premoveRef.current;
+        const curVisited = [initialFenRef.current, ...movesRef.current.map((m) => m.fenAfter)];
+        if (
+          queued &&
+          !evaluateVariantGameOver(
+            liveFenRef.current,
+            variantRef.current,
+            curVisited,
+            modifiersRef.current,
+          )
+        ) {
+          window.setTimeout(() => {
+            if (sessionRef.current !== currentSession) return;
+            const stillHumanTurn =
+              variantRef.current === 'fourway'
+                ? getFourWayTurnFromFen(liveFenRef.current) === fourWayPlayerColor
+                : getTurnFromFen(liveFenRef.current) === playerColor;
+            if (!stillHumanTurn) return;
+            const pm = premoveRef.current;
+            setPremove(null);
+            if (!pm) return;
+            const moved = commitMove(pm.from, pm.to, pm.promotion);
+            if (!moved) {
+              soundEngine.play('illegal');
+            }
+          }, 65);
+        }
+      }
+    };
+
+    // Hikaru Nakamura 0.1s predictive premove: if he queued one and it's still legal, snap it in 100ms!
+    const queuedBotPremove = botPremovesRef.current[botSeatKey];
+    if (queuedBotPremove) {
+      delete botPremovesRef.current[botSeatKey];
+      if (botToMove === 'hikaru-nakamura') {
+        const matched = findMatchingLegalUci(
+          fen,
+          currentVariant,
+          queuedBotPremove.from,
+          queuedBotPremove.to,
+          queuedBotPremove.promotion,
+          activeModifiers,
+          currentSubMoves,
+        );
+        if (matched) {
+          const lastOppUci = movesRef.current[movesRef.current.length - 1]?.uci;
+          const predictionHit =
+            Boolean(lastOppUci) && lastOppUci === queuedBotPremove.predictedOpponentUci;
+          setBotThinking(true);
+          botTimerRef.current = window.setTimeout(() => {
+            botTimerRef.current = null;
+            pendingBotMoveRef.current = null;
+            if (sessionRef.current !== currentSession) return;
+            setBotThinking(false);
+            commitUciMove(matched.uci, {
+              isBotPremove: true,
+              premovePredictionHit: predictionHit,
+            });
+            runHumanPremoveIfReady();
+          }, 100);
+          return () => clearBotTimer();
+        }
+      }
+    }
+
     setBotThinking(true);
 
     const startedAt = performance.now();
@@ -732,7 +828,6 @@ export default function App() {
         currentVariant,
         activeModifiers,
         currentSubMoves,
-        botToMove === 'custom-ai' ? customBotConfigRef.current : undefined,
       )
       .then((res) => {
         if (sessionRef.current !== currentSession || !res) {
@@ -749,47 +844,21 @@ export default function App() {
           if (res.kind === 'cheat') {
             commitCheatMove(res);
           } else {
-            commitUciMove(res.uci);
+            if (res.predictedPremove && botToMove === 'hikaru-nakamura') {
+              botPremovesRef.current[botSeatKey] = res.predictedPremove;
+            }
+            commitUciMove(res.uci, res.botTaunt ? { botTaunt: res.botTaunt } : undefined);
           }
 
-          // Execute queued premove only if it is actually the human player's turn now
-          // (respects Double Turn 2nd moves, Coin Flip extra bot turns, and 4-Way turn order!)
-          const isHumanTurnNow =
-            variantRef.current === 'fourway'
-              ? getFourWayTurnFromFen(liveFenRef.current) === fourWayPlayerColor
-              : getTurnFromFen(liveFenRef.current) === playerColor;
-          if (matchMode === 'human-vs-bot' && isHumanTurnNow) {
-            const queued = premoveRef.current;
-            const curVisited = [initialFenRef.current, ...movesRef.current.map((m) => m.fenAfter)];
-            if (
-              queued &&
-              !evaluateVariantGameOver(
-                liveFenRef.current,
-                variantRef.current,
-                curVisited,
-                modifiersRef.current,
-              )
-            ) {
-              window.setTimeout(() => {
-                if (sessionRef.current !== currentSession) return;
-                const stillHumanTurn =
-                  variantRef.current === 'fourway'
-                    ? getFourWayTurnFromFen(liveFenRef.current) === fourWayPlayerColor
-                    : getTurnFromFen(liveFenRef.current) === playerColor;
-                if (!stillHumanTurn) return;
-                const pm = premoveRef.current;
-                setPremove(null);
-                if (!pm) return;
-                const moved = commitMove(pm.from, pm.to, pm.promotion);
-                if (!moved) {
-                  soundEngine.play('illegal');
-                }
-              }, 65);
-            }
-          }
+          runHumanPremoveIfReady();
         };
 
-        const targetMs = computeBotDelayMs(botMoveDelaySecRef.current, jitterRatio);
+        const rawTargetMs = computeBotDelayMs(botMoveDelaySecRef.current, jitterRatio);
+        // Hikaru plays blitz speed even when the delay slider is turned up
+        const targetMs =
+          botToMove === 'hikaru-nakamura' && rawTargetMs > 0
+            ? Math.min(rawTargetMs, 750)
+            : rawTargetMs;
         const elapsed = performance.now() - startedAt;
         const wait = Math.max(0, targetMs - elapsed);
 
@@ -821,6 +890,7 @@ export default function App() {
     blackBotId,
     fourWayBots,
     botMatchPaused,
+    isCustomEditing,
     gameOver,
     commitMove,
     commitUciMove,
@@ -834,20 +904,32 @@ export default function App() {
       targetSide: PlaySideChoice = sideChoice,
       targetVariant: ChessVariant = variant,
       targetModifiers: GameModifierId[] = modifiersRef.current,
+      customStartFen?: string,
     ) => {
       clearBotTimer();
+      botPremovesRef.current = {};
       sessionRef.current += 1;
+      const currentSession = sessionRef.current;
       engineClient.reset().catch(() => {});
 
       const sanitizedMods = sanitizeModifiersForVariant(targetModifiers, targetVariant);
       const startSubMoves = initialSubMovesFor(sanitizedMods);
-      const freshFen = createInitialFenForVariant(targetVariant);
+      const enterEditor = targetVariant === 'custom' && !customStartFen;
+      const freshFen =
+        targetVariant === 'custom'
+          ? customStartFen ?? CUSTOM_EMPTY_FEN
+          : createInitialFenForVariant(targetVariant);
       const resolvedColor: Color =
         targetSide === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : targetSide;
+
+      if (targetVariant === 'custom' && customStartFen) {
+        savedCustomFenRef.current = customStartFen;
+      }
 
       variantRef.current = targetVariant;
       modifiersRef.current = sanitizedMods;
       subMovesLeftRef.current = startSubMoves;
+      isCustomEditingRef.current = enterEditor;
       initialFenRef.current = freshFen;
       liveFenRef.current = freshFen;
       movesRef.current = [];
@@ -855,9 +937,10 @@ export default function App() {
       setVariant(targetVariant);
       setModifiers(sanitizedMods);
       setSubMovesLeft(startSubMoves);
+      setIsCustomEditing(enterEditor);
       setCoinFlipNotice(null);
       setMatchMode('human-vs-bot');
-      setBotMatchPaused(false);
+      setBotMatchPaused(enterEditor);
       setBotId(targetBotId);
       setSideChoice(targetSide);
       setPlayerColor(resolvedColor);
@@ -881,6 +964,17 @@ export default function App() {
       setGameOver(null);
       setGameOverDismissed(false);
       setActiveView('play');
+
+      if (targetVariant === 'custom' && customStartFen) {
+        engineClient
+          .evalPosition(customStartFen, [customStartFen], 'custom', sanitizedMods, startSubMoves)
+          .then((ev) => {
+            if (sessionRef.current === currentSession && movesRef.current.length === 0) {
+              setEvalScore(ev);
+            }
+          })
+          .catch(() => {});
+      }
     },
     [botId, sideChoice, variant, fourWaySideChoice, clearBotTimer],
   );
@@ -892,6 +986,7 @@ export default function App() {
       targetModifiers: GameModifierId[] = modifiersRef.current,
     ) => {
       clearBotTimer();
+      botPremovesRef.current = {};
       sessionRef.current += 1;
       engineClient.reset().catch(() => {});
 
@@ -906,6 +1001,7 @@ export default function App() {
       variantRef.current = 'fourway';
       modifiersRef.current = sanitizedMods;
       subMovesLeftRef.current = startSubMoves;
+      isCustomEditingRef.current = false;
       initialFenRef.current = freshFen;
       liveFenRef.current = freshFen;
       movesRef.current = [];
@@ -913,6 +1009,7 @@ export default function App() {
       setVariant('fourway');
       setModifiers(sanitizedMods);
       setSubMovesLeft(startSubMoves);
+      setIsCustomEditing(false);
       setCoinFlipNotice(null);
       setMatchMode('human-vs-bot');
       setBotMatchPaused(false);
@@ -942,6 +1039,7 @@ export default function App() {
       targetModifiers: GameModifierId[] = modifiersRef.current,
     ) => {
       clearBotTimer();
+      botPremovesRef.current = {};
       sessionRef.current += 1;
       engineClient.reset().catch(() => {});
 
@@ -952,6 +1050,7 @@ export default function App() {
       variantRef.current = 'fourway';
       modifiersRef.current = sanitizedMods;
       subMovesLeftRef.current = startSubMoves;
+      isCustomEditingRef.current = false;
       initialFenRef.current = freshFen;
       liveFenRef.current = freshFen;
       movesRef.current = [];
@@ -959,6 +1058,7 @@ export default function App() {
       setVariant('fourway');
       setModifiers(sanitizedMods);
       setSubMovesLeft(startSubMoves);
+      setIsCustomEditing(false);
       setCoinFlipNotice(null);
       setMatchMode('bot-vs-bot');
       setFourWayBots(targetBots);
@@ -986,17 +1086,30 @@ export default function App() {
       autoStart = false,
       targetVariant: ChessVariant = variant,
       targetModifiers: GameModifierId[] = modifiersRef.current,
+      customStartFen?: string,
     ) => {
       clearBotTimer();
+      botPremovesRef.current = {};
       sessionRef.current += 1;
+      const currentSession = sessionRef.current;
       engineClient.reset().catch(() => {});
 
       const sanitizedMods = sanitizeModifiersForVariant(targetModifiers, targetVariant);
       const startSubMoves = initialSubMovesFor(sanitizedMods);
-      const freshFen = createInitialFenForVariant(targetVariant);
+      const enterEditor = targetVariant === 'custom' && !customStartFen;
+      const freshFen =
+        targetVariant === 'custom'
+          ? customStartFen ?? CUSTOM_EMPTY_FEN
+          : createInitialFenForVariant(targetVariant);
+
+      if (targetVariant === 'custom' && customStartFen) {
+        savedCustomFenRef.current = customStartFen;
+      }
+
       variantRef.current = targetVariant;
       modifiersRef.current = sanitizedMods;
       subMovesLeftRef.current = startSubMoves;
+      isCustomEditingRef.current = enterEditor;
       initialFenRef.current = freshFen;
       liveFenRef.current = freshFen;
       movesRef.current = [];
@@ -1004,11 +1117,12 @@ export default function App() {
       setVariant(targetVariant);
       setModifiers(sanitizedMods);
       setSubMovesLeft(startSubMoves);
+      setIsCustomEditing(enterEditor);
       setCoinFlipNotice(null);
       setMatchMode('bot-vs-bot');
       setWhiteBotId(wBot);
       setBlackBotId(bBot);
-      setBotMatchPaused(!autoStart);
+      setBotMatchPaused(enterEditor ? true : !autoStart);
       setOrientation('w');
       if (targetVariant === 'fourway') {
         setFourWayOrientation('w');
@@ -1024,6 +1138,17 @@ export default function App() {
       setGameOver(null);
       setGameOverDismissed(false);
       setActiveView('play');
+
+      if (targetVariant === 'custom' && customStartFen) {
+        engineClient
+          .evalPosition(customStartFen, [customStartFen], 'custom', sanitizedMods, startSubMoves)
+          .then((ev) => {
+            if (sessionRef.current === currentSession && movesRef.current.length === 0) {
+              setEvalScore(ev);
+            }
+          })
+          .catch(() => {});
+      }
     },
     [whiteBotId, blackBotId, variant, clearBotTimer],
   );
@@ -1046,19 +1171,26 @@ export default function App() {
 
       if (nextVariant !== variantRef.current) {
         clearBotTimer();
+        botPremovesRef.current = {};
         sessionRef.current += 1;
         engineClient.reset().catch(() => {});
         const freshFen = createInitialFenForVariant(nextVariant);
         const startSubMoves = initialSubMovesFor(cleaned);
+        const enterEditor = nextVariant === 'custom';
 
         variantRef.current = nextVariant;
         subMovesLeftRef.current = startSubMoves;
+        isCustomEditingRef.current = enterEditor;
         initialFenRef.current = freshFen;
         liveFenRef.current = freshFen;
         movesRef.current = [];
 
         setVariant(nextVariant);
         setSubMovesLeft(startSubMoves);
+        setIsCustomEditing(enterEditor);
+        if (enterEditor) {
+          setBotMatchPaused(true);
+        }
         setCoinFlipNotice(null);
         setInitialFen(freshFen);
         setLiveFen(freshFen);
@@ -1134,7 +1266,129 @@ export default function App() {
     ],
   );
 
+  const handleOpenCustomEditor = useCallback(
+    (useEmpty = false) => {
+      clearBotTimer();
+      sessionRef.current += 1;
+      engineClient.reset().catch(() => {});
+
+      const targetFen = useEmpty
+        ? CUSTOM_EMPTY_FEN
+        : savedCustomFenRef.current || initialFenRef.current || CUSTOM_EMPTY_FEN;
+
+      variantRef.current = 'custom';
+      isCustomEditingRef.current = true;
+      initialFenRef.current = targetFen;
+      liveFenRef.current = targetFen;
+      movesRef.current = [];
+
+      setVariant('custom');
+      setIsCustomEditing(true);
+      setBotMatchPaused(true);
+      setCoinFlipNotice(null);
+      setInitialFen(targetFen);
+      setLiveFen(targetFen);
+      setMoves([]);
+      setViewPly(null);
+      setSelectedDropPiece(null);
+      setEvalScore({ cp: 0, mate: null });
+      setBotThinking(false);
+      setPremove(null);
+      setGameOver(null);
+      setGameOverDismissed(false);
+      setActiveView('play');
+    },
+    [clearBotTimer],
+  );
+
+  const handleCustomEditorSquareAction = useCallback(
+    (sq: BoardSquare, mode: 'click' | 'paint' | 'erase') => {
+      if (!isCustomEditingRef.current) return;
+      const nextFen = applyCustomEditorSquare(
+        liveFenRef.current,
+        sq,
+        customEditorTool,
+        modifiersRef.current,
+        mode,
+      );
+      if (nextFen !== liveFenRef.current) {
+        liveFenRef.current = nextFen;
+        initialFenRef.current = nextFen;
+        setLiveFen(nextFen);
+        setInitialFen(nextFen);
+      }
+    },
+    [customEditorTool],
+  );
+
+  const handleCustomEditorMovePiece = useCallback((from: BoardSquare, to: BoardSquare | null) => {
+    if (!isCustomEditingRef.current) return;
+    const nextFen = moveCustomEditorPiece(liveFenRef.current, from, to);
+    if (nextFen !== liveFenRef.current) {
+      liveFenRef.current = nextFen;
+      initialFenRef.current = nextFen;
+      setLiveFen(nextFen);
+      setInitialFen(nextFen);
+    }
+  }, []);
+
+  const handleCustomEditorTurnChange = useCallback((turn: Color) => {
+    if (!isCustomEditingRef.current) return;
+    const nextFen = setCustomFenTurn(liveFenRef.current, turn);
+    if (nextFen !== liveFenRef.current) {
+      liveFenRef.current = nextFen;
+      initialFenRef.current = nextFen;
+      setLiveFen(nextFen);
+      setInitialFen(nextFen);
+    }
+  }, []);
+
+  const handleCustomEditorPreset = useCallback((presetFen: string) => {
+    if (!isCustomEditingRef.current) return;
+    liveFenRef.current = presetFen;
+    initialFenRef.current = presetFen;
+    setLiveFen(presetFen);
+    setInitialFen(presetFen);
+  }, []);
+
+  const handleStartCustomMatch = useCallback(() => {
+    const fen = liveFenRef.current;
+    const check = validateCustomBoard(fen, modifiersRef.current);
+    if (!check.valid) return;
+    savedCustomFenRef.current = fen;
+    if (matchMode === 'bot-vs-bot') {
+      startBotVsBotMatch(whiteBotId, blackBotId, true, 'custom', modifiersRef.current, fen);
+    } else {
+      startHumanMatch(botId, sideChoice, 'custom', modifiersRef.current, fen);
+    }
+  }, [
+    matchMode,
+    whiteBotId,
+    blackBotId,
+    botId,
+    sideChoice,
+    startBotVsBotMatch,
+    startHumanMatch,
+  ]);
+
   const restartCurrentMatch = useCallback(() => {
+    if (variant === 'custom') {
+      if (isCustomEditingRef.current) {
+        handleOpenCustomEditor(true);
+        return;
+      }
+      const saved = savedCustomFenRef.current;
+      if (validateCustomBoard(saved, modifiersRef.current).valid) {
+        if (matchMode === 'bot-vs-bot') {
+          startBotVsBotMatch(whiteBotId, blackBotId, true, 'custom', modifiersRef.current, saved);
+        } else {
+          startHumanMatch(botId, sideChoice, 'custom', modifiersRef.current, saved);
+        }
+      } else {
+        handleOpenCustomEditor(false);
+      }
+      return;
+    }
     if (variant === 'fourway') {
       if (matchMode === 'bot-vs-bot') {
         startFourWayBotMatch(fourWayBots, false, modifiersRef.current);
@@ -1157,6 +1411,7 @@ export default function App() {
     variant,
     fourWayBots,
     fourWaySideChoice,
+    handleOpenCustomEditor,
     startBotVsBotMatch,
     startHumanMatch,
     startFourWayBotMatch,
@@ -1165,7 +1420,7 @@ export default function App() {
 
   const handlePlayerMove = useCallback(
     (from: BoardSquare, to: BoardSquare, promotion?: AnyPieceSymbol) => {
-      if (matchMode !== 'human-vs-bot' || gameOver) return;
+      if (matchMode !== 'human-vs-bot' || gameOver || isCustomEditingRef.current) return;
       const isTurn =
         variantRef.current === 'fourway'
           ? getFourWayTurnFromFen(liveFenRef.current) === fourWayPlayerColor
@@ -1187,6 +1442,7 @@ export default function App() {
     if (totalPlies === 0) return;
 
     clearBotTimer();
+    botPremovesRef.current = {};
     sessionRef.current += 1;
     setBotThinking(false);
     setPremove(null);
@@ -1322,13 +1578,19 @@ export default function App() {
 
   const displayedEval = useMemo<EvalScore>(() => {
     if (isLiveView) return evalScore;
-    if (viewPly === 0) return initialEvalForVariant(variant);
+    if (viewPly === 0) return moves[0]?.evalBefore ?? initialEvalForVariant(variant);
     return moves[viewPly - 1]?.evalAfter ?? evalScore;
   }, [isLiveView, evalScore, viewPly, moves, variant]);
 
   const material = useMemo(
-    () => computeVariantMaterial(displayedFen, variant, modifiers),
-    [displayedFen, variant, modifiers],
+    () => computeVariantMaterial(displayedFen, variant, modifiers, initialFen),
+    [displayedFen, variant, modifiers, initialFen],
+  );
+
+  const isCustomEditorActive = variant === 'custom' && isCustomEditing;
+  const customValidation = useMemo(
+    () => (isCustomEditorActive ? validateCustomBoard(liveFen, modifiers) : null),
+    [isCustomEditorActive, liveFen, modifiers],
   );
 
   const fourWayBoardMeta = useMemo(() => {
@@ -1373,7 +1635,7 @@ export default function App() {
   const liveFwTurn: FourWayColor = isFourWay ? getFourWayTurnFromFen(liveFen) : 'w';
   const isPlayerTurn = isFourWay
     ? !isBotVsBot && !gameOver && liveFwTurn === fourWayPlayerColor
-    : !isBotVsBot && !gameOver && liveTurn === playerColor;
+    : !isBotVsBot && !gameOver && !isCustomEditorActive && liveTurn === playerColor;
   const botColor: Color = playerColor === 'w' ? 'b' : 'w';
   const topSide: Color = orientation === 'w' ? 'b' : 'w';
   const bottomSide: Color = orientation;
@@ -1498,7 +1760,7 @@ export default function App() {
       !gameOver &&
       (isPlayerTurn || settings.allowPremoves);
     const matAdv = side === 'w' ? material.whiteDiff : -material.whiteDiff;
-    const isTurnNow = !gameOver && liveTurn === side;
+    const isTurnNow = !gameOver && !isCustomEditorActive && liveTurn === side;
 
     return (
       <div className="flex items-center justify-between gap-3 px-1 py-1.5 min-h-[50px]">
@@ -1673,13 +1935,15 @@ export default function App() {
 
   const botSelectOptions = (
     <>
-      <optgroup label="Custom Prompt Bot">
-        <option value="custom-ai">
-          {customBotProfile.name} — {customBotProfile.eloLabel} (Custom Prompt)
-        </option>
-      </optgroup>
       <optgroup label="Standard Ladder (7 Bots)">
         {BOT_PROFILES.filter((b) => b.category === 'standard').map((b) => (
+          <option key={b.id} value={b.id}>
+            {b.name} — {b.eloLabel}
+          </option>
+        ))}
+      </optgroup>
+      <optgroup label="Grandmasters & Creators (4 Bots)">
+        {BOT_PROFILES.filter((b) => b.category === 'masters').map((b) => (
           <option key={b.id} value={b.id}>
             {b.name} — {b.eloLabel}
           </option>
@@ -1807,6 +2071,10 @@ export default function App() {
                   : null
               }
               premove={isBotVsBot ? null : premove}
+              editorMode={isCustomEditorActive}
+              editorTool={customEditorTool}
+              onEditorSquareAction={handleCustomEditorSquareAction}
+              onEditorMovePiece={handleCustomEditorMovePiece}
               onPlayerMove={handlePlayerMove}
               onSetPremove={handleSetPremove}
             />
@@ -1837,13 +2105,23 @@ export default function App() {
             setGameOverDismissed(true);
           }}
           onRematch={() =>
-            variant === 'fourway'
-              ? matchMode === 'bot-vs-bot'
-                ? startFourWayBotMatch(fourWayBots, true)
-                : startFourWayHumanMatch(fourWayBots, fourWaySideChoice)
-              : matchMode === 'bot-vs-bot'
-                ? startBotVsBotMatch(whiteBotId, blackBotId, true, variant)
-                : startHumanMatch(botId, sideChoice, variant)
+            variant === 'custom'
+              ? restartCurrentMatch()
+              : variant === 'fourway'
+                ? matchMode === 'bot-vs-bot'
+                  ? startFourWayBotMatch(fourWayBots, true)
+                  : startFourWayHumanMatch(fourWayBots, fourWaySideChoice)
+                : matchMode === 'bot-vs-bot'
+                  ? startBotVsBotMatch(whiteBotId, blackBotId, true, variant)
+                  : startHumanMatch(botId, sideChoice, variant)
+          }
+          onEditCustomBoard={
+            variant === 'custom'
+              ? () => {
+                  exitFullscreen();
+                  handleOpenCustomEditor(false);
+                }
+              : undefined
           }
           onChooseOpponent={() => {
             setGameOverDismissed(true);
@@ -1917,6 +2195,22 @@ export default function App() {
             </button>
             <button
               type="button"
+              onClick={() => setActiveView('online')}
+              className={`py-1 whitespace-nowrap shrink-0 transition-colors border-b-2 flex items-center gap-1.5 ${
+                activeView === 'online'
+                  ? 'text-[#F4F0E8] border-[#C69C53]'
+                  : 'text-[#9C968C] border-transparent hover:text-[#E8E4DC]'
+              }`}
+            >
+              <span>Online</span>
+              {mp.room && (
+                <span className="font-mono-tabular text-[11px] text-[#C69C53]">
+                  ({mp.room.code})
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
               onClick={() => setSettingsOpen(true)}
               className="py-1 whitespace-nowrap shrink-0 text-[#9C968C] hover:text-[#E8E4DC] border-b-2 border-transparent transition-colors"
             >
@@ -1939,7 +2233,22 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1">
-        {activeView === 'opponents' ? (
+        {activeView === 'online' ? (
+          mp.room && (mp.room.status === 'playing' || mp.room.status === 'finished') ? (
+            <OnlineGameArena
+              mp={mp}
+              settings={settings}
+              onOpenSettings={() => setSettingsOpen(true)}
+            />
+          ) : (
+            <OnlineLobby
+              mp={mp}
+              settings={settings}
+              initialJoinCode={pendingJoinCode}
+              onClearInitialJoinCode={() => setPendingJoinCode(null)}
+            />
+          )
+        ) : activeView === 'opponents' ? (
           <BotSelector
             matchMode={matchMode}
             variant={variant}
@@ -1951,12 +2260,6 @@ export default function App() {
             sideChoice={sideChoice}
             fourWayBots={fourWayBots}
             fourWaySideChoice={fourWaySideChoice}
-            customBotPrompt={customBotPrompt}
-            customBotName={customBotName}
-            customBotConfig={customBotConfig}
-            customBotProfile={customBotProfile}
-            onChangeCustomBotPrompt={setCustomBotPrompt}
-            onChangeCustomBotName={setCustomBotName}
             onChangeMode={handleSelectorModeChange}
             onSelectVariant={handleSelectorVariantChange}
             onToggleModifier={handleToggleModifier}
@@ -2042,6 +2345,10 @@ export default function App() {
                         : null
                     }
                     premove={isBotVsBot ? null : premove}
+                    editorMode={isCustomEditorActive}
+                    editorTool={customEditorTool}
+                    onEditorSquareAction={handleCustomEditorSquareAction}
+                    onEditorMovePiece={handleCustomEditorMovePiece}
                     onPlayerMove={handlePlayerMove}
                     onSetPremove={handleSetPremove}
                   />
@@ -2071,6 +2378,10 @@ export default function App() {
                       type="button"
                       onClick={() => {
                         if (matchMode !== 'human-vs-bot') {
+                          if (isCustomEditorActive) {
+                            setMatchMode('human-vs-bot');
+                            return;
+                          }
                           if (isFourWay) {
                             startFourWayHumanMatch(fourWayBots, fourWaySideChoice);
                           } else {
@@ -2090,6 +2401,11 @@ export default function App() {
                       type="button"
                       onClick={() => {
                         if (matchMode !== 'bot-vs-bot') {
+                          if (isCustomEditorActive) {
+                            setMatchMode('bot-vs-bot');
+                            setBotMatchPaused(true);
+                            return;
+                          }
                           if (isFourWay) {
                             startFourWayBotMatch(fourWayBots, false);
                           } else {
@@ -2258,7 +2574,21 @@ export default function App() {
                         <select
                           id="white-bot-select"
                           value={whiteBotId}
-                          onChange={(e) => startBotVsBotMatch(e.target.value as BotId, blackBotId, false, variant)}
+                          onChange={(e) => {
+                            const nextId = e.target.value as BotId;
+                            if (isCustomEditorActive) {
+                              setWhiteBotId(nextId);
+                            } else {
+                              startBotVsBotMatch(
+                                nextId,
+                                blackBotId,
+                                false,
+                                variant,
+                                modifiersRef.current,
+                                variant === 'custom' ? savedCustomFenRef.current : undefined,
+                              );
+                            }
+                          }}
                           className="w-full bg-[#26231F] border border-[#E8E4DC]/12 rounded-lg px-2 py-1.5 text-xs font-medium text-[#F4F0E8] focus:outline-none focus:ring-2 focus:ring-[#C69C53]"
                         >
                           {botSelectOptions}
@@ -2271,7 +2601,21 @@ export default function App() {
                         <select
                           id="black-bot-select"
                           value={blackBotId}
-                          onChange={(e) => startBotVsBotMatch(whiteBotId, e.target.value as BotId, false, variant)}
+                          onChange={(e) => {
+                            const nextId = e.target.value as BotId;
+                            if (isCustomEditorActive) {
+                              setBlackBotId(nextId);
+                            } else {
+                              startBotVsBotMatch(
+                                whiteBotId,
+                                nextId,
+                                false,
+                                variant,
+                                modifiersRef.current,
+                                variant === 'custom' ? savedCustomFenRef.current : undefined,
+                              );
+                            }
+                          }}
                           className="w-full bg-[#26231F] border border-[#E8E4DC]/12 rounded-lg px-2 py-1.5 text-xs font-medium text-[#F4F0E8] focus:outline-none focus:ring-2 focus:ring-[#C69C53]"
                         >
                           {botSelectOptions}
@@ -2279,7 +2623,7 @@ export default function App() {
                       </div>
                     </div>
 
-                    {botMatchPaused && moves.length === 0 && !gameOver && (
+                    {botMatchPaused && moves.length === 0 && !gameOver && !isCustomEditorActive && (
                       <button
                         type="button"
                         onClick={() => setBotMatchPaused(false)}
@@ -2298,40 +2642,51 @@ export default function App() {
                     <select
                       id="quick-bot-select"
                       value={botId}
-                      onChange={(e) => startHumanMatch(e.target.value as BotId, sideChoice, variant)}
+                      onChange={(e) => {
+                        const nextId = e.target.value as BotId;
+                        if (isCustomEditorActive) {
+                          setBotId(nextId);
+                        } else {
+                          startHumanMatch(
+                            nextId,
+                            sideChoice,
+                            variant,
+                            modifiersRef.current,
+                            variant === 'custom' ? savedCustomFenRef.current : undefined,
+                          );
+                        }
+                      }}
                       className="w-full bg-[#26231F] border border-[#E8E4DC]/12 rounded-lg px-2.5 py-1.5 text-sm font-medium text-[#F4F0E8] focus:outline-none focus:ring-2 focus:ring-[#C69C53]"
                     >
                       {botSelectOptions}
                     </select>
                   </div>
                 )}
-
-                {((isFourWay && Object.values(fourWayBots).includes('custom-ai')) ||
-                  (!isFourWay && !isBotVsBot && botId === 'custom-ai') ||
-                  (!isFourWay && isBotVsBot && (whiteBotId === 'custom-ai' || blackBotId === 'custom-ai'))) && (
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-[#C7C0B5] bg-[#24211D] border border-[#C69C53]/25 rounded-lg px-2.5 py-1.5">
-                    <span className="truncate">
-                      <span className="text-[#C69C53] font-semibold">Prompt:</span>{' '}
-                      {customBotConfig.traits.slice(0, 3).join(' · ')}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSetupTab('setup');
-                        setActiveView('opponents');
-                      }}
-                      className="text-[#C69C53] hover:text-[#E2BC72] font-medium whitespace-nowrap shrink-0"
-                    >
-                      Edit
-                    </button>
-                  </div>
-                )}
               </div>
 
+              {isCustomEditorActive && customValidation ? (
+                <CustomBoardEditor
+                  tool={customEditorTool}
+                  turn={liveTurn}
+                  matchMode={matchMode}
+                  validation={customValidation}
+                  whitePieceColor={settings.whitePieceColor}
+                  blackPieceColor={settings.blackPieceColor}
+                  colorBrightness={settings.colorBrightness}
+                  onSelectTool={setCustomEditorTool}
+                  onChangeTurn={handleCustomEditorTurnChange}
+                  onLoadPresetFen={handleCustomEditorPreset}
+                  onStartMatch={handleStartCustomMatch}
+                />
+              ) : (
+                <>
               {/* Live Move Rating Feedback Strip (Expandable to Full Board-Grounded Move Explanation) */}
               {settings.showMoveRatings && (
                 <div className="border-b border-[#E8E4DC]/10 bg-[#191714]">
-                  {displayedMove?.classification ? (
+                  {displayedMove?.classification ? (() => {
+                    const isBestMove = displayedMove.classification === 'best';
+                    const isExpanded = !isBestMove && explanationExpanded;
+                    return (
                     <div className="px-4 py-3">
                       <div className="flex items-start gap-3">
                         <div className="mt-0.5 shrink-0">
@@ -2339,21 +2694,27 @@ export default function App() {
                         </div>
 
                         <div
-                          className="min-w-0 flex-1 cursor-pointer group"
-                          onClick={() => setExplanationExpanded((prev) => !prev)}
-                          role="button"
-                          tabIndex={0}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              setExplanationExpanded((prev) => !prev);
-                            }
-                          }}
-                          aria-expanded={explanationExpanded}
+                          className={`min-w-0 flex-1 ${isBestMove ? '' : 'cursor-pointer group'}`}
+                          onClick={isBestMove ? undefined : () => setExplanationExpanded((prev) => !prev)}
+                          role={isBestMove ? undefined : 'button'}
+                          tabIndex={isBestMove ? undefined : 0}
+                          onKeyDown={
+                            isBestMove
+                              ? undefined
+                              : (e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    setExplanationExpanded((prev) => !prev);
+                                  }
+                                }
+                          }
+                          aria-expanded={isBestMove ? undefined : isExpanded}
                           title={
-                            explanationExpanded
-                              ? 'Collapse move explanation'
-                              : 'Maximize for full move explanation'
+                            isBestMove
+                              ? undefined
+                              : isExpanded
+                                ? 'Collapse move explanation'
+                                : 'Maximize for full move explanation'
                           }
                         >
                           <div className="flex items-center justify-between gap-2">
@@ -2373,6 +2734,18 @@ export default function App() {
                               <span style={{ color: CLASSIFICATION_META[displayedMove.classification].color }}>
                                 {CLASSIFICATION_META[displayedMove.classification].label}
                               </span>
+                              {displayedMove.isBotPremove && (
+                                <span
+                                  className="ml-1.5 font-mono-tabular text-[10px] font-semibold text-[#60A5FA]"
+                                  title={
+                                    displayedMove.premovePredictionHit
+                                      ? 'Hikaru predicted your move and premoved in 0.1s!'
+                                      : 'Hikaru premoved in 0.1s on a wrong prediction!'
+                                  }
+                                >
+                                  ⚡ 0.1s {displayedMove.premovePredictionHit ? 'Predicted!' : 'Premove'}
+                                </span>
+                              )}
                             </span>
 
                             <div className="flex items-center gap-2 shrink-0">
@@ -2381,40 +2754,57 @@ export default function App() {
                                   {formattedEvalText}
                                 </span>
                               )}
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setExplanationExpanded((prev) => !prev);
-                                }}
-                                aria-label={
-                                  explanationExpanded
-                                    ? 'Minimize move explanation'
-                                    : 'Maximize move explanation'
-                                }
-                                title={
-                                  explanationExpanded
-                                    ? 'Minimize explanation'
-                                    : 'Maximize full explanation'
-                                }
-                                className="w-6 h-6 rounded-md bg-[#26231F] group-hover:bg-[#322E28] border border-[#E8E4DC]/12 flex items-center justify-center text-[#C69C53] transition-colors"
-                              >
-                                {explanationExpanded ? (
-                                  <Minimize2 className="w-3.5 h-3.5" />
-                                ) : (
-                                  <Maximize2 className="w-3.5 h-3.5" />
-                                )}
-                              </button>
+                              {!isBestMove && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setExplanationExpanded((prev) => !prev);
+                                  }}
+                                  aria-label={
+                                    isExpanded
+                                      ? 'Minimize move explanation'
+                                      : 'Maximize move explanation'
+                                  }
+                                  title={
+                                    isExpanded
+                                      ? 'Minimize explanation'
+                                      : 'Maximize full explanation'
+                                  }
+                                  className="w-6 h-6 rounded-md bg-[#26231F] group-hover:bg-[#322E28] border border-[#E8E4DC]/12 flex items-center justify-center text-[#C69C53] transition-colors"
+                                >
+                                  {isExpanded ? (
+                                    <Minimize2 className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <Maximize2 className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              )}
                             </div>
                           </div>
 
-                          {!explanationExpanded ? (
-                            <p className="text-xs text-[#9C968C] mt-0.5 truncate group-hover:text-[#CFC8BC] transition-colors">
-                              {displayedMove.comment ??
-                                CLASSIFICATION_META[displayedMove.classification].description}
-                            </p>
+                          {!isExpanded ? (
+                            <>
+                              {displayedMove.botTaunt ? (
+                                <p className="text-xs italic text-[#E8AE78] mt-0.5 line-clamp-2">
+                                  “{displayedMove.botTaunt}”
+                                </p>
+                              ) : (
+                                <p className={`text-xs text-[#9C968C] mt-0.5 truncate ${isBestMove ? '' : 'group-hover:text-[#CFC8BC] transition-colors'}`}>
+                                  {isBestMove
+                                    ? `${displayedMove.san} is the best engine move`
+                                    : (displayedMove.comment ??
+                                        CLASSIFICATION_META[displayedMove.classification].description)}
+                                </p>
+                              )}
+                            </>
                           ) : (
                             <div className="mt-2 space-y-2.5 max-h-52 overflow-y-auto arena-scroll pr-1">
+                              {displayedMove.botTaunt && (
+                                <p className="text-xs sm:text-[13px] italic text-[#E8AE78] leading-relaxed">
+                                  “{displayedMove.botTaunt}”
+                                </p>
+                              )}
                               <p className="text-xs sm:text-[13px] text-[#E6E0D6] leading-relaxed">
                                 {displayedMove.detailedExplanation ??
                                   displayedMove.comment ??
@@ -2463,7 +2853,8 @@ export default function App() {
                         </div>
                       </div>
                     </div>
-                  ) : (
+                    );
+                  })() : (
                     <div className="px-4 py-3 min-h-[64px] flex items-center">
                       <div className="min-w-0 flex-1">
                         <div className="text-xs font-medium text-[#D8D2C5]">
@@ -2514,6 +2905,16 @@ export default function App() {
                           : currentOpening ?? activeVariant.name}
                   </span>
                   <div className="flex items-center gap-2.5 shrink-0">
+                    {variant === 'custom' && (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenCustomEditor(false)}
+                        className="inline-flex items-center gap-1 text-[#C69C53] hover:text-[#E2BC72] font-medium whitespace-nowrap shrink-0"
+                      >
+                        <Pencil className="w-3 h-3" />
+                        <span>Edit Board</span>
+                      </button>
+                    )}
                     {!isLiveView && (
                       <button
                         type="button"
@@ -2537,7 +2938,10 @@ export default function App() {
               )}
 
               {/* Scrollable Algebraic Move List */}
-              <div className="flex-1 min-h-[160px] overflow-y-auto arena-scroll px-2 py-2">
+              <div
+                ref={moveListContainerRef}
+                className="flex-1 min-h-[160px] overflow-y-auto arena-scroll px-2 py-2"
+              >
                 {moves.length === 0 ? (
                   <div className="h-full flex flex-col items-center justify-center text-center px-5 py-6">
                     <p className="text-sm font-medium text-[#B8B1A6]">
@@ -2572,13 +2976,15 @@ export default function App() {
                                   ? 'Echo Chess: whenever a non-King piece makes a capture, it transforms into the piece it just took.'
                                   : variant === 'fischer'
                                     ? 'Fischer 960: click your King then click your castling Rook (or g/c square) to castle.'
-                                    : isBotVsBot
-                                      ? botMatchPaused
-                                        ? 'Choose your variant and both bots, then click Start Bot Match.'
-                                        : 'Watch both bots play automatically, or enter Fullscreen for a pure board view.'
-                                      : `Click or drag any piece to play.${
-                                          settings.allowPremoves ? ' Queue premoves during the bot’s turn.' : ''
-                                        }`}
+                                    : variant === 'custom'
+                                      ? 'Custom Chess: playing from your custom starting position. Click Edit Board above anytime to rearrange pieces.'
+                                      : isBotVsBot
+                                        ? botMatchPaused
+                                          ? 'Choose your variant and both bots, then click Start Bot Match.'
+                                          : 'Watch both bots play automatically, or enter Fullscreen for a pure board view.'
+                                        : `Click or drag any piece to play.${
+                                            settings.allowPremoves ? ' Queue premoves during the bot’s turn.' : ''
+                                          }`}
                     </p>
                   </div>
                 ) : isFourWay ? (
@@ -2627,7 +3033,6 @@ export default function App() {
                         </button>
                       );
                     })}
-                    <div ref={moveListEndRef} />
                   </div>
                 ) : (
                   <div className="space-y-0.5">
@@ -2692,7 +3097,6 @@ export default function App() {
                         </div>
                       );
                     })}
-                    <div ref={moveListEndRef} />
                   </div>
                 )}
               </div>
@@ -2745,13 +3149,15 @@ export default function App() {
                   <ChevronLast className="w-4 h-4" />
                 </button>
               </div>
+                </>
+              )}
 
               {/* Match Action Controls */}
               <div className="p-3 border-t border-[#E8E4DC]/10 bg-[#1B1916] grid grid-cols-5 gap-1.5">
                 {isBotVsBot ? (
                   <button
                     type="button"
-                    disabled={Boolean(gameOver)}
+                    disabled={Boolean(gameOver) || isCustomEditorActive}
                     onClick={() => setBotMatchPaused((prev) => !prev)}
                     className="py-2 px-1.5 rounded-lg bg-[#26231F] hover:bg-[#312D28] disabled:opacity-35 text-[11px] font-medium text-[#E8E4DC] flex flex-col items-center gap-1 transition-colors whitespace-nowrap"
                   >
@@ -2766,7 +3172,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={handleUndo}
-                    disabled={moves.length === 0}
+                    disabled={moves.length === 0 || isCustomEditorActive}
                     className="py-2 px-1.5 rounded-lg bg-[#26231F] hover:bg-[#312D28] disabled:opacity-35 text-[11px] font-medium text-[#E8E4DC] flex flex-col items-center gap-1 transition-colors whitespace-nowrap"
                   >
                     <Undo2 className="w-4 h-4 text-[#B8B1A6]" />
@@ -2869,14 +3275,17 @@ export default function App() {
           setGameOverDismissed(true);
         }}
         onRematch={() =>
-          variant === 'fourway'
-            ? matchMode === 'bot-vs-bot'
-              ? startFourWayBotMatch(fourWayBots, true)
-              : startFourWayHumanMatch(fourWayBots, fourWaySideChoice)
-            : matchMode === 'bot-vs-bot'
-              ? startBotVsBotMatch(whiteBotId, blackBotId, true, variant)
-              : startHumanMatch(botId, sideChoice, variant)
+          variant === 'custom'
+            ? restartCurrentMatch()
+            : variant === 'fourway'
+              ? matchMode === 'bot-vs-bot'
+                ? startFourWayBotMatch(fourWayBots, true)
+                : startFourWayHumanMatch(fourWayBots, fourWaySideChoice)
+              : matchMode === 'bot-vs-bot'
+                ? startBotVsBotMatch(whiteBotId, blackBotId, true, variant)
+                : startHumanMatch(botId, sideChoice, variant)
         }
+        onEditCustomBoard={variant === 'custom' ? () => handleOpenCustomEditor(false) : undefined}
         onChooseOpponent={() => {
           setGameOverDismissed(true);
           setActiveView('opponents');

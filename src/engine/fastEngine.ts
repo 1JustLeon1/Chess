@@ -4,8 +4,8 @@
  * and Root Multi-PV evaluation. Runs inside a Web Worker for zero UI jank.
  */
 
-import type { GameModifierId } from '../types/chess';
-import { modifierKeySignature } from '../data/modifiers';
+import type { GameModifierId } from '../types/chess.ts';
+import { modifierKeySignature } from '../data/modifiers.ts';
 
 // Piece encodings: 1..6 White (P,N,B,R,Q,K), -1..-6 Black
 export const EMPTY = 0;
@@ -196,7 +196,7 @@ const FILES_STR = 'abcdefgh';
 const PROMO_CHARS = ['', '', 'n', 'b', 'r', 'q'];
 const PIECE_SAN_CHAR = ['', '', 'N', 'B', 'R', 'Q', 'K'];
 
-export type Standard8x8Variant = 'standard' | 'random' | 'fischer' | 'echo' | 'backrooms';
+export type Standard8x8Variant = 'standard' | 'random' | 'fischer' | 'echo' | 'backrooms' | 'custom';
 
 export function sqToAlg(sq: number): string {
   const f = sq & 7;

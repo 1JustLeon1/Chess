@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { BotProfile } from '../types/chess';
 import { ChessPiece } from './ChessPiece';
 
@@ -24,6 +24,10 @@ export function BotAvatar({ bot, size = 'md' }: BotAvatarProps) {
       ? `${baseUrl}${bot.avatarImage.slice(1)}`
       : bot.avatarImage
     : undefined;
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [resolvedAvatarSrc]);
 
   if (resolvedAvatarSrc && !imgFailed) {
     return (

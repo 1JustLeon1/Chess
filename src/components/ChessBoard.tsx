@@ -12,13 +12,25 @@ import type {
   BoardSquare,
   ChessColorId,
   ChessVariant,
+  CustomEditorTool,
   FourWayColor,
   GameModifierId,
   MoveClassification,
   Premove,
 } from '../types/chess';
-import { ChessPiece } from './ChessPiece';
-import { MoveBadge } from './MoveBadge';
+import {
+  computeBrilliantGeometry,
+  computeMoveAnimationPayload,
+  computePromoPosition,
+  fwDisplayToBoard,
+  type BoardPieceSummary,
+  type CapturedGhostItem,
+  type DragState,
+  type MoveSlideItem,
+  type PendingPromotion,
+} from './board/boardGeometry';
+import { BoardOverlays } from './board/BoardOverlays';
+import { BoardSquareCell } from './ChessBoard.1';
 
 interface ChessBoardProps {
   fen: string;
@@ -44,55 +56,15 @@ interface ChessBoardProps {
   onClearDropPiece?: () => void;
   lastMove: { ply?: number; from: BoardSquare; to: BoardSquare; classification?: MoveClassification } | null;
   premove: Premove | null;
+  editorMode?: boolean;
+  editorTool?: CustomEditorTool;
+  onEditorSquareAction?: (sq: BoardSquare, mode: 'click' | 'paint' | 'erase') => void;
+  onEditorMovePiece?: (from: BoardSquare, to: BoardSquare | null) => void;
   onPlayerMove: (from: BoardSquare, to: BoardSquare, promotion?: AnyPieceSymbol) => void;
   onSetPremove: (pm: Premove | null) => void;
 }
 
-interface DragState {
-  from: BoardSquare;
-  piece: AnyPieceSymbol;
-  color: Color;
-  fourWayColor?: FourWayColor;
-  startX: number;
-  startY: number;
-  x: number;
-  y: number;
-  active: boolean;
-}
 
-interface PendingPromotion {
-  from: BoardSquare;
-  to: BoardSquare;
-  options: AnyPieceSymbol[];
-  pieceColor: Color;
-  fourWayColor?: FourWayColor;
-}
-
-function fwDisplayToBoard(visRow: number, visCol: number, orient: FourWayColor): [number, number] {
-  switch (orient) {
-    case 'l':
-      return [visCol, 13 - visRow];
-    case 'b':
-      return [13 - visRow, 13 - visCol];
-    case 'd':
-      return [13 - visCol, visRow];
-    default:
-      return [visRow, visCol];
-  }
-}
-
-function fwBoardToDisplay(r: number, c: number, orient: FourWayColor): [number, number] {
-  switch (orient) {
-    case 'l':
-      return [13 - c, r];
-    case 'b':
-      return [13 - r, 13 - c];
-    case 'd':
-      return [c, 13 - r];
-    default:
-      return [r, c];
-  }
-}
 
 export function ChessBoard({
   fen,
@@ -118,6 +90,10 @@ export function ChessBoard({
   onClearDropPiece,
   lastMove,
   premove,
+  editorMode = false,
+  editorTool,
+  onEditorSquareAction,
+  onEditorMovePiece,
   onPlayerMove,
   onSetPremove,
 }: ChessBoardProps) {
@@ -125,12 +101,40 @@ export function ChessBoard({
   const [selectedSquare, setSelectedSquare] = useState<BoardSquare | null>(null);
   const [pendingPromo, setPendingPromo] = useState<PendingPromotion | null>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
+  const editorPaintRef = useRef<{ active: boolean; mode: 'paint' | 'erase'; lastSq: string | null }>({
+    active: false,
+    mode: 'paint',
+    lastSq: null,
+  });
   const [brilliantAnim, setBrilliantAnim] = useState<{
     key: string;
     from: BoardSquare;
     to: BoardSquare;
   } | null>(null);
   const lastBrilliantKeyRef = useRef<string | null>(null);
+  const [moveSlides, setMoveSlides] = useState<Map<BoardSquare, MoveSlideItem>>(() => new Map());
+  const [capturedGhost, setCapturedGhost] = useState<CapturedGhostItem | null>(null);
+  const prevPieceMapRef = useRef<Map<string, BoardPieceSummary> | null>(null);
+  const lastAnimatedMoveKeyRef = useRef<string | null>(null);
+  const lastDraggedMoveRef = useRef<{ from: BoardSquare; to: BoardSquare; ts: number } | null>(null);
+
+  // Stop editor drag-painting on global pointerup/cancel
+  useEffect(() => {
+    if (!editorMode) {
+      editorPaintRef.current.active = false;
+      return;
+    }
+    const stopPaint = () => {
+      editorPaintRef.current.active = false;
+      editorPaintRef.current.lastSq = null;
+    };
+    window.addEventListener('pointerup', stopPaint);
+    window.addEventListener('pointercancel', stopPaint);
+    return () => {
+      window.removeEventListener('pointerup', stopPaint);
+      window.removeEventListener('pointercancel', stopPaint);
+    };
+  }, [editorMode]);
 
   useEffect(() => {
     if (showMoveRatings && lastMove?.classification === 'brilliant') {
@@ -363,8 +367,16 @@ export function ChessBoard({
           }
           const targetSq = `${parsed.files[fileIdx]}${parsed.ranks[rankIdx]}`;
           if (targetSq !== drag.from) {
-            tryExecuteOrQueue(drag.from, targetSq);
+            if (editorMode) {
+              onEditorMovePiece?.(drag.from, targetSq);
+            } else {
+              lastDraggedMoveRef.current = { from: drag.from, to: targetSq, ts: Date.now() };
+              tryExecuteOrQueue(drag.from, targetSq);
+            }
           }
+        } else if (editorMode) {
+          // Dropping a piece outside the board in editor mode deletes it cleanly
+          onEditorMovePiece?.(drag.from, null);
         }
       }
       setDrag(null);
@@ -381,6 +393,7 @@ export function ChessBoard({
   });
 
   const handleSquareClick = (sq: BoardSquare) => {
+    if (editorMode) return;
     if (!isLiveView || isGameOver) return;
     if (pendingPromo) {
       setPendingPromo(null);
@@ -422,6 +435,22 @@ export function ChessBoard({
     color: Color,
     fourWayColor?: FourWayColor,
   ) => {
+    if (editorMode) {
+      if (e.button === 0 && editorTool?.kind === 'move') {
+        setDrag({
+          from: sq,
+          piece,
+          color,
+          fourWayColor,
+          startX: e.clientX,
+          startY: e.clientY,
+          x: e.clientX,
+          y: e.clientY,
+          active: false,
+        });
+      }
+      return;
+    }
     if (e.button !== 0 || !isLiveView || isGameOver) return;
     if (!canSelectPiece({ color, fourWayColor })) return;
     if (!isPlayerTurn && !allowPremoves) return;
@@ -445,8 +474,36 @@ export function ChessBoard({
     });
   };
 
+  const handleEditorSquarePointerDown = (e: React.PointerEvent, sq: BoardSquare) => {
+    if (!editorMode) return;
+    if (e.button === 2) {
+      e.preventDefault();
+      onEditorSquareAction?.(sq, 'erase');
+      editorPaintRef.current = { active: true, mode: 'erase', lastSq: sq };
+      return;
+    }
+    if (e.button !== 0) return;
+    if (editorTool?.kind === 'move') return;
+
+    const actionMode = editorTool?.kind === 'erase' ? 'erase' : 'click';
+    onEditorSquareAction?.(sq, actionMode);
+    editorPaintRef.current = {
+      active: true,
+      mode: editorTool?.kind === 'erase' ? 'erase' : 'paint',
+      lastSq: sq,
+    };
+  };
+
+  const handleEditorSquarePointerEnter = (sq: BoardSquare) => {
+    if (!editorMode || !editorPaintRef.current.active) return;
+    if (editorPaintRef.current.lastSq === sq) return;
+    editorPaintRef.current.lastSq = sq;
+    onEditorSquareAction?.(sq, editorPaintRef.current.mode);
+  };
+
   const handleContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
+    if (editorMode) return;
     setSelectedSquare(null);
     setPendingPromo(null);
     onClearDropPiece?.();
@@ -460,72 +517,109 @@ export function ChessBoard({
   const isBig = parsed.cols >= 14;
   const isWide = parsed.cols === 16 && parsed.rows === 8;
 
-  const promoPosition = useMemo(() => {
-    if (!pendingPromo) return null;
-    const fIdx = parsed.files.indexOf(pendingPromo.to[0]);
-    const rIdx = parsed.ranks.indexOf(pendingPromo.to.slice(1));
-    if (isFourWay && fIdx >= 0 && rIdx >= 0) {
-      const [visRow, visCol] = fwBoardToDisplay(rIdx, fIdx, fourWayOrientation);
-      return { col: visCol, isTop: visRow < 7 };
-    }
-    const col = orientation === 'w' ? fIdx : parsed.cols - 1 - fIdx;
-    const topRank = String(parsed.rows);
-    const targetRank = pendingPromo.to.slice(1);
-    const isTop =
-      (orientation === 'w' && targetRank === topRank) ||
-      (orientation === 'b' && targetRank === '1');
-    return { col, isTop };
-  }, [pendingPromo, orientation, fourWayOrientation, isFourWay, parsed.files, parsed.ranks, parsed.cols, parsed.rows]);
+  const promoPosition = useMemo(
+    () =>
+      computePromoPosition(
+        pendingPromo,
+        orientation,
+        fourWayOrientation,
+        isFourWay,
+        parsed.files,
+        parsed.ranks,
+        parsed.cols,
+        parsed.rows,
+      ),
+    [pendingPromo, orientation, fourWayOrientation, isFourWay, parsed.files, parsed.ranks, parsed.cols, parsed.rows],
+  );
 
   const pieceColorFor = (c: Color): ChessColorId => (c === 'w' ? whitePieceColor : blackPieceColor);
   const colPct = 100 / parsed.cols;
   const rowPct = 100 / parsed.rows;
 
-  const brilliantGeo = useMemo(() => {
-    if (!brilliantAnim) return null;
-    let toRow: number;
-    let toCol: number;
-    let fromRow: number;
-    let fromCol: number;
-    if (isFourWay) {
-      const tF = parsed.files.indexOf(brilliantAnim.to[0]);
-      const tR = parsed.ranks.indexOf(brilliantAnim.to.slice(1));
-      if (tF < 0 || tR < 0) return null;
-      [toRow, toCol] = fwBoardToDisplay(tR, tF, fourWayOrientation);
-      const fF = parsed.files.indexOf(brilliantAnim.from[0]);
-      const fR = parsed.ranks.indexOf(brilliantAnim.from.slice(1));
-      [fromRow, fromCol] = fF >= 0 && fR >= 0 ? fwBoardToDisplay(fR, fF, fourWayOrientation) : [toRow, toCol];
-    } else {
-      toCol = displayFiles.indexOf(brilliantAnim.to[0]);
-      toRow = displayRanks.indexOf(brilliantAnim.to.slice(1));
-      if (toCol < 0 || toRow < 0) return null;
-      fromCol = displayFiles.indexOf(brilliantAnim.from[0]);
-      fromRow = displayRanks.indexOf(brilliantAnim.from.slice(1));
-    }
-    const pieceStepPct = isBig ? 108.7 : 116.3;
-    const dxPct = fromCol >= 0 ? Math.round((fromCol - toCol) * pieceStepPct) : 0;
-    const dyPct = fromRow >= 0 ? Math.round((fromRow - toRow) * pieceStepPct) : 0;
-    const stepMs = isBig ? 36 : parsed.size === 4 ? 105 : 64;
-    return {
-      key: brilliantAnim.key,
-      toRow,
-      toCol,
-      dxPct,
-      dyPct,
-      stepMs,
-    };
-  }, [brilliantAnim, displayFiles, displayRanks, parsed.size, parsed.files, parsed.ranks, isBig, isFourWay, fourWayOrientation]);
+  const brilliantGeo = useMemo(
+    () =>
+      computeBrilliantGeometry(
+        brilliantAnim,
+        displayFiles,
+        displayRanks,
+        parsed.files,
+        parsed.ranks,
+        parsed.size,
+        isBig,
+        isFourWay,
+        fourWayOrientation,
+      ),
+    [brilliantAnim, displayFiles, displayRanks, parsed.size, parsed.files, parsed.ranks, isBig, isFourWay, fourWayOrientation],
+  );
 
   const isBrilliantMove = showMoveRatings && lastMove?.classification === 'brilliant';
+  const lastMoveKey = lastMove ? `${lastMove.ply ?? ''}|${lastMove.from}|${lastMove.to}` : undefined;
+
+  useEffect(() => {
+    const prevPieces = prevPieceMapRef.current;
+    prevPieceMapRef.current = pieceBySquare;
+
+    if (editorMode || !lastMove?.to || !prevPieces) {
+      if (!lastMove?.to || editorMode) {
+        lastAnimatedMoveKeyRef.current = null;
+        setMoveSlides(new Map());
+        setCapturedGhost(null);
+      }
+      return;
+    }
+
+    const animKey = `${lastMove.ply ?? ''}|${lastMove.from}|${lastMove.to}|${fen}`;
+    if (lastAnimatedMoveKeyRef.current === animKey) return;
+    lastAnimatedMoveKeyRef.current = animKey;
+
+    const dragInfo = lastDraggedMoveRef.current;
+    const isDragSnap = Boolean(
+      dragInfo &&
+        dragInfo.from === lastMove.from &&
+        dragInfo.to === lastMove.to &&
+        Date.now() - dragInfo.ts < 650,
+    );
+    if (isDragSnap) {
+      lastDraggedMoveRef.current = null;
+    }
+
+    const payload = computeMoveAnimationPayload({
+      key: animKey,
+      from: lastMove.from,
+      to: lastMove.to,
+      prevPieces,
+      nextPieces: pieceBySquare,
+      isDragSnap,
+      displayFiles,
+      displayRanks,
+      files: parsed.files,
+      ranks: parsed.ranks,
+      isBig,
+      isFourWay,
+      fourWayOrientation,
+    });
+
+    setMoveSlides(payload.slides);
+    setCapturedGhost(payload.capturedGhost);
+
+    const timer = window.setTimeout(() => {
+      setMoveSlides((cur) => (cur === payload.slides ? new Map() : cur));
+      setCapturedGhost((cur) => (cur?.key === animKey ? null : cur));
+    }, 340);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lastMove?.ply, lastMove?.from, lastMove?.to, fen, editorMode]);
 
   return (
     <div
       ref={boardRef}
       onContextMenu={handleContextMenu}
       className={`relative ${isWide ? 'aspect-[2/1]' : 'aspect-square'} w-full rounded-lg overflow-hidden select-none touch-none ${
-        isFourWay
-          ? 'bg-[#1A1815] border border-[#E8E4DC]/10 shadow-[0_14px_38px_rgba(0,0,0,0.45)]'
-          : 'border border-[#E8E4DC]/12 shadow-[0_14px_38px_rgba(0,0,0,0.5)]'
+        editorMode
+          ? 'border-2 border-[#C69C53]/80 shadow-[0_14px_38px_rgba(0,0,0,0.5)]'
+          : isFourWay
+            ? 'bg-[#1A1815] border border-[#E8E4DC]/10 shadow-[0_14px_38px_rgba(0,0,0,0.45)]'
+            : 'border border-[#E8E4DC]/12 shadow-[0_14px_38px_rgba(0,0,0,0.5)]'
       } ${brilliantGeo ? 'brilliant-board-impact' : ''}`}
       role="grid"
       aria-label="Chessboard"
@@ -567,282 +661,95 @@ export function ChessBoard({
 
             const sq = `${file}${rank}`;
             const piece = pieceBySquare.get(sq);
-            const isSelected = selectedSquare === sq;
-            const isLastFrom = lastMove?.from === sq;
-            const isLastTo = lastMove?.to === sq;
-            const isPremoveSq = premove?.from === sq || premove?.to === sq;
-            const isLegalTarget = legalTargets.has(sq);
-            const isAttackedRoyal = parsed.attackedRoyalSquares.includes(sq);
+            const isSelected = !editorMode && selectedSquare === sq;
+            const isLastFrom = !editorMode && lastMove?.from === sq;
+            const isLastTo = !editorMode && lastMove?.to === sq;
+            const isPremoveSq = !editorMode && (premove?.from === sq || premove?.to === sq);
+            const isLegalTarget = !editorMode && legalTargets.has(sq);
+            const isAttackedRoyal = !editorMode && parsed.attackedRoyalSquares.includes(sq);
             const isBeingDragged = drag?.active && drag.from === sq;
 
             const baseBg = isLight ? lightSq.squareFill : darkSq.squareFill;
             const coordColor = isLight ? lightSq.squareCoord : darkSq.squareCoord;
 
-            const brilliantDist = brilliantGeo
-              ? Math.hypot(rowIdx - brilliantGeo.toRow, colIdx - brilliantGeo.toCol)
-              : 0;
-            const waveDelayMs = brilliantGeo
-              ? Math.round(525 + brilliantDist * brilliantGeo.stepMs)
-              : 0;
-
             return (
-              <div
+              <BoardSquareCell
                 key={sq}
-                role="gridcell"
-                data-square={sq}
-                onClick={() => handleSquareClick(sq)}
-                onPointerDown={(e) => {
-                  if (piece) handlePiecePointerDown(e, sq, piece.type, piece.color, piece.fourWayColor);
-                }}
-                className={`relative flex items-center justify-center ${
-                  isLegalTarget
-                    ? 'cursor-pointer'
-                    : piece &&
-                        canSelectPiece(piece) &&
-                        isLiveView &&
-                        !isGameOver &&
-                        (isPlayerTurn || allowPremoves)
-                      ? 'cursor-grab active:cursor-grabbing'
-                      : 'cursor-default'
-                }`}
-                style={{ backgroundColor: baseBg }}
-              >
-                {isSelected ? (
-                  <div className="absolute inset-0 bg-[#F4D03F]/45 ring-2 ring-inset ring-[#F9E79F]/85 pointer-events-none" />
-                ) : isBrilliantMove && isLastTo ? (
-                  <div className="absolute inset-0 bg-[#26C6BE]/68 pointer-events-none" />
-                ) : isBrilliantMove && isLastFrom ? (
-                  <div className="absolute inset-0 bg-[#1BADA6]/48 pointer-events-none" />
-                ) : isLastFrom || isLastTo ? (
-                  <div className="absolute inset-0 bg-[#E5C13D]/35 pointer-events-none" />
-                ) : null}
-
-                {isPremoveSq && (
-                  <div className="absolute inset-0 bg-[#D14343]/50 pointer-events-none" />
-                )}
-
-                {isAttackedRoyal && (
-                  <div
-                    className="absolute inset-0 pointer-events-none"
-                    style={{
-                      background:
-                        'radial-gradient(circle, rgba(220,38,38,0.85) 0%, rgba(220,38,38,0.45) 52%, transparent 78%)',
-                    }}
-                  />
-                )}
-
-                {colIdx === 0 && (
-                  <span
-                    className={`absolute font-mono-tabular font-semibold leading-none pointer-events-none z-[2] ${
-                      isBig
-                        ? 'top-0 left-0.5 text-[7px] sm:text-[8px]'
-                        : parsed.size === 4
-                          ? 'top-0.5 left-1 text-xs'
-                          : 'top-0.5 left-1 text-[10px] sm:text-[11px]'
-                    }`}
-                    style={{ color: coordColor }}
-                  >
-                    {rank}
-                  </span>
-                )}
-
-                {rowIdx === parsed.rows - 1 && (
-                  <span
-                    className={`absolute font-mono-tabular font-semibold leading-none pointer-events-none z-[2] ${
-                      isBig
-                        ? 'bottom-0 right-0.5 text-[7px] sm:text-[8px]'
-                        : parsed.size === 4
-                          ? 'bottom-0.5 right-1 text-xs'
-                          : 'bottom-0.5 right-1 text-[10px] sm:text-[11px]'
-                    }`}
-                    style={{ color: coordColor }}
-                  >
-                    {file}
-                  </span>
-                )}
-
-                {showLegalMoves && isLegalTarget && (
-                  <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-10">
-                    {piece ? (
-                      <div
-                        className={`${
-                          isBig
-                            ? 'w-[90%] h-[90%] rounded-full border-[2px] sm:border-[3px]'
-                            : 'w-[86%] h-[86%] rounded-full border-[5px] sm:border-[6px]'
-                        } ${isPlayerTurn ? 'border-black/28' : 'border-[#C93B3B]/55'}`}
-                      />
-                    ) : (
-                      <div
-                        className={`w-[30%] h-[30%] rounded-full ${
-                          selectedDropPiece
-                            ? 'bg-[#C69C53]/80 ring-2 ring-[#F9E79F]/70'
-                            : isPlayerTurn
-                              ? 'bg-black/28 ring-1 ring-white/20'
-                              : 'bg-[#C93B3B]/55'
-                        }`}
-                      />
-                    )}
-                  </div>
-                )}
-
-                {piece && (
-                  <div
-                    key={isLastTo && brilliantGeo ? `bpiece-${brilliantGeo.key}` : undefined}
-                    className={`${isBig ? 'w-[92%] h-[92%]' : 'w-[86%] h-[86%]'} relative transition-opacity duration-100 ${
-                      isLastTo && brilliantGeo
-                        ? 'z-[25] brilliant-piece-slam'
-                        : 'z-[5]'
-                    } ${isBeingDragged ? 'opacity-25' : 'opacity-100'}`}
-                    style={
-                      isLastTo && brilliantGeo
-                        ? ({
-                            '--b-dx': `${brilliantGeo.dxPct}%`,
-                            '--b-dy': `${brilliantGeo.dyPct}%`,
-                          } as React.CSSProperties)
-                        : undefined
-                    }
-                  >
-                    <ChessPiece
-                      type={piece.type}
-                      color={piece.color}
-                      fourWayColor={piece.fourWayColor}
-                      colorId={pieceColorFor(piece.color)}
-                      brightness={colorBrightness}
-                      backrooms={variant === 'backrooms'}
-                    />
-                  </div>
-                )}
-
-                {/* Per-square dark spotlight veil that clears right as the teal shockwave hits */}
-                {brilliantGeo && !isLastFrom && !isLastTo && (
-                  <div
-                    key={`bdim-${brilliantGeo.key}`}
-                    className="absolute inset-0 z-[12] pointer-events-none brilliant-dim-in"
-                  >
-                    <div
-                      className="w-full h-full bg-[#090B0E]/60 brilliant-dim-out"
-                      style={{ animationDelay: `${waveDelayMs}ms` }}
-                    />
-                  </div>
-                )}
-
-                {/* Per-square radial Brilliant Teal shockwave flash */}
-                {brilliantGeo && brilliantDist > 0.01 && (
-                  <div
-                    key={`bwave-${brilliantGeo.key}`}
-                    className="absolute inset-0 z-[14] pointer-events-none brilliant-wave-flash"
-                    style={{
-                      animationDelay: `${waveDelayMs}ms`,
-                      backgroundColor: isLight
-                        ? 'rgba(72, 229, 221, 0.72)'
-                        : 'rgba(27, 173, 166, 0.78)',
-                    }}
-                  />
-                )}
-
-                {showMoveRatings && isLastTo && lastMove?.classification && (
-                  <div
-                    key={brilliantGeo ? `bbadge-${brilliantGeo.key}` : undefined}
-                    className={`absolute pointer-events-none ${
-                      isBig ? 'top-0 right-0 scale-[0.62] origin-top-right' : 'top-0.5 right-0.5'
-                    } ${brilliantGeo ? 'z-[28] brilliant-badge-pop' : 'z-20'}`}
-                  >
-                    <MoveBadge classification={lastMove.classification} size="board" />
-                  </div>
-                )}
-              </div>
+                sq={sq}
+                file={file}
+                rank={rank}
+                rowIdx={rowIdx}
+                colIdx={colIdx}
+                rows={parsed.rows}
+                boardSize={parsed.size}
+                isLight={isLight}
+                isBig={isBig}
+                baseBg={baseBg}
+                coordColor={coordColor}
+                piece={piece}
+                pieceColorId={piece ? pieceColorFor(piece.color) : whitePieceColor}
+                colorBrightness={colorBrightness}
+                variant={variant}
+                editorMode={editorMode}
+                editorTool={editorTool}
+                isSelected={isSelected}
+                isLastFrom={isLastFrom}
+                isLastTo={isLastTo}
+                isPremoveSq={isPremoveSq}
+                isLegalTarget={isLegalTarget}
+                isAttackedRoyal={isAttackedRoyal}
+                isBeingDragged={Boolean(isBeingDragged)}
+                isBrilliantMove={isBrilliantMove}
+                isPlayerTurn={isPlayerTurn}
+                isLiveView={isLiveView}
+                isGameOver={isGameOver}
+                allowPremoves={allowPremoves}
+                showLegalMoves={showLegalMoves}
+                showMoveRatings={showMoveRatings}
+                selectedDropPiece={selectedDropPiece}
+                canSelect={piece ? canSelectPiece(piece) : false}
+                lastMoveClassification={lastMove?.classification}
+                lastMoveKey={lastMoveKey}
+                moveSlide={moveSlides.get(sq)}
+                capturedGhost={
+                  capturedGhost && capturedGhost.sq === sq
+                    ? {
+                        key: capturedGhost.key,
+                        piece: capturedGhost.piece,
+                        colorId: pieceColorFor(capturedGhost.piece.color),
+                      }
+                    : null
+                }
+                brilliantGeo={brilliantGeo}
+                onSquareClick={handleSquareClick}
+                onEditorSquarePointerDown={handleEditorSquarePointerDown}
+                onEditorSquarePointerEnter={handleEditorSquarePointerEnter}
+                onPiecePointerDown={handlePiecePointerDown}
+              />
             );
           }),
         )}
       </div>
 
-      {/* Floating BRILLIANT !! Callout Banner */}
-      {brilliantGeo && (
-        <div
-          key={`bbanner-${brilliantGeo.key}`}
-          className="absolute z-[32] pointer-events-none brilliant-banner-life flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#1BADA6] text-white shadow-[0_6px_24px_rgba(27,173,166,0.75),0_2px_8px_rgba(0,0,0,0.45)] border border-[#8BF7F0]/60 whitespace-nowrap"
-          style={{
-            left: `${Math.max(18, Math.min(82, (brilliantGeo.toCol + 0.5) * colPct))}%`,
-            top:
-              brilliantGeo.toRow === 0
-                ? `${(brilliantGeo.toRow + 1) * rowPct + 1.5}%`
-                : `${Math.max(1.5, brilliantGeo.toRow * rowPct - (isWide ? 9.5 : 5.2))}%`,
-          }}
-        >
-          <span className="font-mono-tabular text-[11px] sm:text-xs font-extrabold tracking-[0.12em] leading-none drop-shadow-[0_1px_1px_rgba(0,0,0,0.3)]">
-            BRILLIANT
-          </span>
-          <span className="inline-flex items-center justify-center px-1 py-0.5 rounded-[3px] border border-white/85 bg-white/15 font-mono-tabular text-[10px] font-black leading-none tracking-tighter">
-            !!
-          </span>
-        </div>
-      )}
-
-      {/* Inline Promotion Picker (8x8 Pawn Q/R/B/N, Tiny House U/W/F, or Bishop Ascension Q/R) */}
-      {pendingPromo && promoPosition && (
-        <div
-          className="absolute inset-0 z-30 bg-black/45"
-          onClick={() => setPendingPromo(null)}
-        >
-          <div
-            className="absolute bg-[#201E1B] border border-[#C69C53]/60 rounded-lg shadow-2xl overflow-hidden flex flex-col"
-            style={{
-              width: `${colPct}%`,
-              minWidth: isBig ? '36px' : undefined,
-              left:
-                isBig && promoPosition.col >= parsed.cols - 1
-                  ? undefined
-                  : `${promoPosition.col * colPct}%`,
-              right: isBig && promoPosition.col >= parsed.cols - 1 ? 0 : undefined,
-              top: promoPosition.isTop ? 0 : undefined,
-              bottom: promoPosition.isTop ? undefined : 0,
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            {(promoPosition.isTop ? pendingPromo.options : [...pendingPromo.options].reverse()).map((p) => (
-              <button
-                key={p}
-                type="button"
-                aria-label={`Promote to ${p}`}
-                onClick={() => {
-                  const { from, to } = pendingPromo;
-                  setPendingPromo(null);
-                  onPlayerMove(from, to, p);
-                }}
-                className="aspect-square w-full p-1.5 hover:bg-[#34302B] transition-colors flex items-center justify-center"
-              >
-                <ChessPiece
-                  type={p}
-                  color={pendingPromo.pieceColor}
-                  fourWayColor={pendingPromo.fourWayColor}
-                  colorId={pieceColorFor(pendingPromo.pieceColor)}
-                  brightness={colorBrightness}
-                  backrooms={variant === 'backrooms'}
-                />
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* Floating dragged piece */}
-      {drag?.active && (
-        <div
-          className={`fixed z-50 pointer-events-none ${
-            isBig ? 'w-10 h-10 sm:w-12 sm:h-12' : 'w-16 h-16'
-          } -translate-x-1/2 -translate-y-1/2 scale-110`}
-          style={{ left: drag.x, top: drag.y }}
-        >
-          <ChessPiece
-            type={drag.piece}
-            color={drag.color}
-            fourWayColor={drag.fourWayColor}
-            colorId={pieceColorFor(drag.color)}
-            brightness={colorBrightness}
-            backrooms={variant === 'backrooms'}
-          />
-        </div>
-      )}
+      <BoardOverlays
+        brilliantGeo={brilliantGeo}
+        pendingPromo={pendingPromo}
+        promoPosition={promoPosition}
+        drag={drag}
+        cols={parsed.cols}
+        colPct={colPct}
+        rowPct={rowPct}
+        isBig={isBig}
+        isWide={isWide}
+        variant={variant}
+        colorBrightness={colorBrightness}
+        pieceColorFor={pieceColorFor}
+        onCancelPromo={() => setPendingPromo(null)}
+        onPickPromo={(from, to, p) => {
+          setPendingPromo(null);
+          onPlayerMove(from, to, p);
+        }}
+      />
     </div>
   );
 }

@@ -2,7 +2,6 @@ import type {
   BotId,
   BotMoveResponse,
   ChessVariant,
-  CustomBotConfig,
   EvalScore,
   GameModifierId,
 } from '../types/chess';
@@ -23,7 +22,6 @@ export type WorkerRequest =
       modifiers?: GameModifierId[];
       subMovesLeft?: number;
       historyFens?: string[];
-      customBotConfig?: CustomBotConfig;
     }
   | {
       type: 'classifyMove';
@@ -101,7 +99,6 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
         msg.modifiers ?? [],
         msg.subMovesLeft,
         bigEngine,
-        msg.customBotConfig,
         fwEngine,
       );
       const res: WorkerResponse = { type: 'botMoveResult', id: msg.id, result };

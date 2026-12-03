@@ -1,12 +1,7 @@
-import type { BotId, BotProfile, MoveClassification } from '../types/chess';
-import {
-  DEFAULT_CUSTOM_BOT_PROMPT,
-  buildCustomBotProfile,
-  compileCustomBotPrompt,
-} from '../engine/customBotCompiler';
+import type { BotId, BotProfile, MoveClassification } from '../types/chess.ts';
 
 export const BOT_PROFILES: BotProfile[] = [
-  // 7 Standard Elo-Rated Bots (100 -> Stockfish 17)
+  // 7 Standard Elo-Rated Bots (100 -> Stockfish 19)
   {
     id: 'elo-100',
     name: 'Barnaby',
@@ -87,19 +82,99 @@ export const BOT_PROFILES: BotProfile[] = [
   },
   {
     id: 'stockfish',
-    name: 'Stockfish 17',
+    name: 'Stockfish 19',
     category: 'standard',
-    eloLabel: '3600 Elo',
-    numericElo: 3600,
-    role: 'Latest Engine',
+    eloLabel: '3650 Elo',
+    numericElo: 3650,
+    role: 'Official SF19 NNUE',
     description:
-      'Pure full-strength calculation with zero mercy. Plays only the objectively strongest engine move on every single turn.',
-    avatarImage: '/src/assets/images/bot_stockfish_1795907042550.jpg',
+      'Powered by the real official Stockfish 19 NNUE engine. Pure full-strength calculation with zero mercy on every single turn.',
+    avatarImage: '/assets/aistudio/IMG_3199_bd8f8487.jpeg',
     emblemAccent: '#94A3B8',
     openingStyle: 'Optimal theory',
   },
 
-  // 5 Extra Special Personality Bots
+  // 4 Chess Legends & Creators
+  {
+    id: 'bobby-fischer',
+    name: 'Bobby Fischer',
+    category: 'masters',
+    eloLabel: '2785 Elo',
+    numericElo: 2785,
+    role: '11th World Champion',
+    description:
+      'Relentless classical precision, razor-sharp 1.e4 attacks, and lethal bishop-pair mastery. Punishes passive play with crystal-clear calculation.',
+    avatarImage: '/assets/aistudio/IMG_3085_9e96220f.jpeg',
+    emblemAccent: '#C8A86B',
+    openingStyle: '1.e4 · Crystal clarity',
+  },
+  {
+    id: 'magnus-carlsen',
+    name: 'Magnus Carlsen',
+    category: 'masters',
+    eloLabel: '2850 Elo',
+    numericElo: 2850,
+    role: 'Endgame Maestro',
+    description:
+      'Universal, suffocating positional squeeze with near-engine accuracy. Grinds tiny advantages into wins and refuses to crack under pressure.',
+    avatarImage: '/assets/aistudio/IMG_3190_d202cf27.jpeg',
+    emblemAccent: '#7AA2C9',
+    openingStyle: 'Universal squeeze',
+  },
+  {
+    id: 'hikaru-nakamura',
+    name: 'Hikaru Nakamura',
+    category: 'masters',
+    eloLabel: '2800 Elo',
+    numericElo: 2800,
+    role: 'Bullet & Premove King',
+    description:
+      'Blistering speed-chess grandmaster who predicts your next move and fires 0.1s premoves. Terrifyingly strong when he reads you — chaotic if he guesses wrong.',
+    avatarImage: '/assets/aistudio/IMG_3189_655739dd.jpeg',
+    emblemAccent: '#E8A838',
+    openingStyle: '0.1s premoves',
+  },
+  {
+    id: 'levy-rozman',
+    name: 'Levy Rozman',
+    category: 'masters',
+    eloLabel: '2350 Elo',
+    numericElo: 2350,
+    role: 'GothamChess (IM)',
+    description:
+      'Energetic International Master who thrives on sharp openings, tactical fireworks, and fearless rook sacrifices — always hunting to sacrifice THE ROOK!',
+    avatarImage: '/assets/aistudio/IMG_3188_56da3721.jpeg',
+    emblemAccent: '#38BDF8',
+    openingStyle: 'Vienna · THE ROOK!',
+  },
+  {
+    id: 'witty-alien',
+    name: 'Witty Alien',
+    category: 'masters',
+    eloLabel: '2450 Elo',
+    numericElo: 2450,
+    role: 'Alien Gambit Creator (CM)',
+    description:
+      'CM Volen Dyulgerov — fearless chaos master who hunts for his signature Alien & Martian Gambits (6.Nxf7!! & 7.Ne6!!), Elephant Gambit, and dazzling brilliant sacrifices at every opportunity.',
+    avatarImage: '/assets/aistudio/IMG_3218_e2091f12.jpeg',
+    emblemAccent: '#4ADE80',
+    openingStyle: 'Alien Gambit · Sacrifices!!',
+  },
+
+  // 6 Extra Special Personality Bots
+  {
+    id: 'mittens',
+    name: 'Mittens',
+    category: 'special',
+    eloLabel: '1? · 3050 Elo',
+    numericElo: 3050,
+    role: 'Ego-Crushing Kitten',
+    description:
+      'Claims to be 1 Elo. Plays ruthless ~3050 Elo Stockfish chess designed to demolish your ego—caging your pieces, suffocating every square, and coldly refusing to take trapped pieces just to watch them suffer. Meow. Hehehe.',
+    avatarImage: '/assets/aistudio/IMG_3228_b5562804.jpeg',
+    emblemAccent: '#E29A5F',
+    openingStyle: 'Cat-and-Mouse · Trapping',
+  },
   {
     id: 'mr-brilliant',
     name: 'Mr Brilliant',
@@ -161,13 +236,10 @@ export const BOT_PROFILES: BotProfile[] = [
     role: 'Hallucinating Cheater',
     description:
       'Plays clueless 850 Elo chess spiced with shameless illegal moves: summons extra pieces, moves your pieces, slides knights like bishops, and teleports through pawns.',
-    avatarImage: '/src/assets/images/bot_cheat_gpt_1795913612891.jpg',
+    avatarImage: '/assets/aistudio/IMG_3198_346d3acd.jpeg',
     emblemAccent: '#9B5DE5',
     openingStyle: 'Illegal chaos',
   },
-
-  // Custom Prompt AI (100% client-side, customizable)
-  buildCustomBotProfile(compileCustomBotPrompt(DEFAULT_CUSTOM_BOT_PROMPT)),
 ];
 
 export const BOT_MAP: Record<BotId, BotProfile> = BOT_PROFILES.reduce(
@@ -179,6 +251,7 @@ export const BOT_MAP: Record<BotId, BotProfile> = BOT_PROFILES.reduce(
 );
 
 export const STANDARD_BOTS = BOT_PROFILES.filter((b) => b.category === 'standard');
+export const MASTER_BOTS = BOT_PROFILES.filter((b) => b.category === 'masters');
 export const SPECIAL_BOTS = BOT_PROFILES.filter((b) => b.category === 'special');
 
 export interface ClassificationMeta {

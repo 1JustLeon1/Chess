@@ -99,6 +99,18 @@ export const CHESS_VARIANTS: VariantProfile[] = [
     accent: '#A8ADB8',
   },
   {
+    id: 'custom',
+    name: 'Custom Chess',
+    shortName: 'Custom',
+    boardSize: 8,
+    cols: 8,
+    rows: 8,
+    tagline: 'Empty board · Place any pieces',
+    rulesSummary:
+      'Starts on an empty 8×8 board with a built-in editor. Place any piece of either color anywhere before starting to create unfair bot battles, endgames, or custom puzzles.',
+    accent: '#D97757',
+  },
+  {
     id: 'chess128',
     name: '128-Square Chess',
     shortName: '128-Sq (16×8)',
@@ -133,6 +145,7 @@ export const VARIANT_MAP: Record<ChessVariant, VariantProfile> = CHESS_VARIANTS.
 );
 
 export const STANDARD_INITIAL_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+export const CUSTOM_EMPTY_FEN = '8/8/8/8/8/8/8/8 w - - 0 1';
 export const TINYHOUSE_INITIAL_FEN = 'fuwk/3p/P3/KWUF[] w - - 0 1';
 export const CHESS128_INITIAL_FEN =
   'rnbqnbrqkrbnqbnr/pppppppppppppppp/16/16/16/16/PPPPPPPPPPPPPPPP/RNBQNBRQKRBNQBNR w KQkq - 0 1';
@@ -248,6 +261,8 @@ export function createInitialFenForVariant(variant: ChessVariant): string {
       return TINYHOUSE_INITIAL_FEN;
     case 'fourway':
       return FOURWAY_INITIAL_FEN;
+    case 'custom':
+      return CUSTOM_EMPTY_FEN;
     case 'chess128':
       return CHESS128_INITIAL_FEN;
     case 'chess256':

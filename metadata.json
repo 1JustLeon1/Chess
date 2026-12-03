@@ -1,6 +1,6 @@
 {
   "name": "Grandmaster Arena",
-  "description": "Play chess against 7 Elo-rated bots up to Stockfish 17 and 4 special personality bots, with live evaluation bar, move ratings, legal move highlights, and premoves.",
+  "description": "Play chess against 7 Elo-rated bots up to Stockfish 19 and 4 special personality bots, with live evaluation bar, move ratings, legal move highlights, and premoves.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

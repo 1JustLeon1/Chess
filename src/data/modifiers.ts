@@ -1,5 +1,5 @@
-import type { ChessVariant, GameModifierId } from '../types/chess';
-import { VARIANT_MAP } from './variants';
+import type { ChessVariant, GameModifierId } from '../types/chess.ts';
+import { VARIANT_MAP } from './variants.ts';
 
 export type ModifierCategory = 'win-condition' | 'turn-control' | 'piece-rules';
 
